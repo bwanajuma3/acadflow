@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import os
@@ -38,9 +38,57 @@ BRAND_ACCENT = "#10B981"
 STORAGE_DIR = Path("acadflow_storage")
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
+ALLOWED_V2_META_FIELDS = {
+    "scope_change_kes",
+    "scope_change_reason",
+    "scope_change_paid",
+    "auto_release_hours",
+    "released_to_client_at",
+    "escrow_frozen",
+    "revision_limit",
+    "revisions_used",
+    "writer_fixed_kes",
+    "withdrawal_requested_at",
+    "withdrawal_method",
+}
+
+
+def utcnow_naive() -> datetime:
+    """Return current UTC time as a naive datetime compatible with SQLAlchemy DateTime columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _row_from_event(e) -> dict:
+    """Safely extract row dict from NiceGUI table custom slot $emit events."""
+    args = e.args
+    if isinstance(args, list) and args:
+        return args[0] if isinstance(args[0], dict) else {}
+    return args if isinstance(args, dict) else {}
+
+
+def _read_upload_bytes(e: events.UploadEventArguments) -> tuple[str, bytes]:
+    """Safely extract (filename, bytes) across NiceGUI versions."""
+    if hasattr(e, "content") and e.content is not None:
+        e.content.seek(0)
+        return getattr(e, "name", "upload.bin"), e.content.read()
+    # Fallback for custom/newer wrappers if present
+    file_obj = getattr(e, "file", None)
+    if file_obj is not None:
+        data = file_obj.read()
+        if hasattr(data, "__await__"):
+            raise RuntimeError("Unexpected coroutine from file.read()")
+        return getattr(file_obj, "name", "upload.bin"), data
+    raise ValueError("No upload content found in upload event.")
+
+
+def _bind_table_search(search_input: ui.input, table: ui.table) -> None:
+    """Safely bind a NiceGUI search input to Quasar QTable filter prop."""
+    table._props["filter"] = ""
+    search_input.on_value_change(lambda e: (table.props(f'filter="{(e.value or "").replace(chr(34), "")}"'), table.update()))
+
 
 # ---------------------------------------------------------------------------
-# SCHEMA MIGRATION HELPER (ADDS phone_number TO users IF MISSING)
+# SCHEMA MIGRATION HELPERS (EXTENDS EXISTING TABLES SAFELY)
 # ---------------------------------------------------------------------------
 def ensure_user_phone_column() -> None:
     try:
@@ -54,12 +102,172 @@ def ensure_user_phone_column() -> None:
         pass
 
 
+def ensure_v2_columns() -> None:
+    is_pg = engine.dialect.name == "postgresql"
+    bool_true = "BOOLEAN DEFAULT TRUE" if is_pg else "BOOLEAN DEFAULT 1"
+    bool_false = "BOOLEAN DEFAULT FALSE" if is_pg else "BOOLEAN DEFAULT 0"
+    dt_type = "TIMESTAMP" if is_pg else "DATETIME"
+
+    migrations = {
+        "assignments": [
+            ("scope_change_kes", "FLOAT DEFAULT 0.0"),
+            ("scope_change_reason", "TEXT"),
+            ("scope_change_paid", bool_true),
+            ("auto_release_hours", "INTEGER DEFAULT 72"),
+            ("released_to_client_at", dt_type),
+            ("escrow_frozen", bool_false),
+            ("revision_limit", "INTEGER DEFAULT 2"),
+            ("revisions_used", "INTEGER DEFAULT 0"),
+            ("writer_fixed_kes", "FLOAT"),
+            ("withdrawal_requested_at", dt_type),
+            ("withdrawal_method", "VARCHAR(128)"),
+        ],
+        "support_tickets": [
+            ("assignment_id", "INTEGER"),
+            ("resolution_split", "VARCHAR(64)"),
+        ],
+    }
+    try:
+        inspector = sa_inspect(engine)
+        existing_tables = set(inspector.get_table_names())
+        with engine.begin() as conn:
+            for tbl, cols in migrations.items():
+                if tbl in existing_tables:
+                    existing_cols = {c["name"] for c in inspector.get_columns(tbl)}
+                    for col_name, col_def in cols:
+                        if col_name not in existing_cols:
+                            conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_def}"))
+    except Exception:
+        pass
+
+
+def get_asg_v2_meta(db, assignment_id: int) -> dict:
+    try:
+        row = db.execute(
+            text(
+                """
+                SELECT COALESCE(scope_change_kes, 0), COALESCE(scope_change_reason, ''),
+                       scope_change_paid, COALESCE(auto_release_hours, 72),
+                       released_to_client_at, escrow_frozen,
+                       COALESCE(revision_limit, 2), COALESCE(revisions_used, 0),
+                       writer_fixed_kes, withdrawal_requested_at, COALESCE(withdrawal_method, '')
+                FROM assignments WHERE id = :aid
+                """
+            ),
+            {"aid": int(assignment_id)},
+        ).fetchone()
+        if row:
+            rel_dt = row[4]
+            if isinstance(rel_dt, str) and rel_dt:
+                try:
+                    rel_dt = datetime.fromisoformat(rel_dt)
+                except ValueError:
+                    rel_dt = None
+            return {
+                "scope_change_kes": float(row[0] or 0),
+                "scope_change_reason": row[1] or "",
+                "scope_change_paid": True if row[2] is None else bool(row[2]),
+                "auto_release_hours": int(row[3] or 72),
+                "released_to_client_at": rel_dt,
+                "escrow_frozen": bool(row[5]) if row[5] is not None else False,
+                "revision_limit": int(row[6] or 2),
+                "revisions_used": int(row[7] or 0),
+                "writer_fixed_kes": float(row[8]) if row[8] is not None else None,
+                "withdrawal_requested_at": row[9],
+                "withdrawal_method": row[10] or "",
+            }
+    except Exception:
+        pass
+    return {
+        "scope_change_kes": 0.0,
+        "scope_change_reason": "",
+        "scope_change_paid": True,
+        "auto_release_hours": 72,
+        "released_to_client_at": None,
+        "escrow_frozen": False,
+        "revision_limit": 2,
+        "revisions_used": 0,
+        "writer_fixed_kes": None,
+        "withdrawal_requested_at": None,
+        "withdrawal_method": "",
+    }
+
+
+def update_asg_v2_meta(db, assignment_id: int, **fields) -> None:
+    safe_fields = {}
+    for k, v in fields.items():
+        if k not in ALLOWED_V2_META_FIELDS:
+            continue
+        if k in ("scope_change_paid", "escrow_frozen") and v is not None:
+            safe_fields[k] = bool(v)
+        else:
+            safe_fields[k] = v
+    if not safe_fields:
+        return
+    set_clauses = ", ".join(f"{k} = :{k}" for k in safe_fields)
+    params = dict(safe_fields)
+    params["aid"] = int(assignment_id)
+    db.execute(text(f"UPDATE assignments SET {set_clauses} WHERE id = :aid"), params)
+
+
+def compute_writer_payout_kes(asg: Assignment, meta: dict) -> float:
+    if meta.get("writer_fixed_kes") is not None and float(meta["writer_fixed_kes"]) > 0:
+        return float(meta["writer_fixed_kes"])
+    comm_pct = float(asg.staff_commission_pct or 50.0)
+    return float(asg.quoted_cost_kes or 0) * (comm_pct / 100.0)
+
+
+def get_deadline_sla_info(deadline: datetime | None, status: str | None) -> tuple[str, str]:
+    if not deadline or (status or "") in ("Completed", "Cancelled"):
+        return (deadline.strftime("%Y-%m-%d %H:%M") if deadline else "—", "blue-grey")
+    now = utcnow_naive()
+    diff_hrs = (deadline - now).total_seconds() / 3600.0
+    if diff_hrs < 0:
+        return (f"OVERDUE ({abs(int(diff_hrs))}h ago)", "negative")
+    if diff_hrs <= 12:
+        return (f"URGENT ({max(1, int(diff_hrs))}h left)", "amber-9")
+    return (deadline.strftime("%Y-%m-%d %H:%M"), "teal")
+
+
+def run_escrow_auto_release_check(db, tenant_id: int | None = None) -> int:
+    q = db.query(Assignment).filter(Assignment.status == "Awaiting Client Acceptance")
+    if tenant_id is not None:
+        q = q.filter(Assignment.tenant_id == tenant_id)
+    candidates = q.all()
+    released_count = 0
+    now = utcnow_naive()
+    for item in candidates:
+        meta = get_asg_v2_meta(db, item.id)
+        if meta["escrow_frozen"]:
+            continue
+        rel_at = meta["released_to_client_at"]
+        if not rel_at:
+            continue
+        bal = max(float(item.quoted_cost_kes or 0) - float(item.amount_paid_kes or 0), 0.0)
+        if bal <= 0 and now >= rel_at + timedelta(hours=meta["auto_release_hours"]):
+            item.status = "Completed"
+            if not item.completed_at:
+                item.completed_at = now
+            db.add(
+                AssignmentLog(
+                    tenant_id=item.tenant_id,
+                    assignment_id=item.id,
+                    actor_name="Escrow Auto-Release Timer",
+                    action_note=f"ESCROW AUTO-RELEASED ({meta['auto_release_hours']}h window elapsed): Status -> Completed",
+                )
+            )
+            released_count += 1
+    if released_count:
+        db.commit()
+    return released_count
+
+
 def get_user_phone_map(db, tenant_id: int | None = None) -> dict[int, str]:
     try:
         if tenant_id is not None:
             rows = db.execute(
                 text("SELECT id, phone_number FROM users WHERE tenant_id = :tid"),
-                {"tid": tenant_id},
+                {"tid": int(tenant_id)},
             ).fetchall()
         else:
             rows = db.execute(text("SELECT id, phone_number FROM users")).fetchall()
@@ -169,7 +377,6 @@ def log_email_event(db, tenant_id: int | None, recipient: str, subject: str, bod
 
 
 def has_client_accepted_work(logs: list[AssignmentLog]) -> bool:
-    """Checks whether the client explicitly accepted the latest delivered work."""
     accepted = False
     for lg in sorted(logs, key=lambda x: x.id or 0):
         note = (lg.action_note or "").lower()
@@ -181,7 +388,6 @@ def has_client_accepted_work(logs: list[AssignmentLog]) -> bool:
 
 
 def is_order_verified_closed(asg: Assignment, logs: list[AssignmentLog] | None = None) -> bool:
-    """True only if paid in full on-platform AND accepted/completed."""
     paid_full = float(asg.amount_paid_kes or 0) >= float(asg.quoted_cost_kes or 0) and float(asg.quoted_cost_kes or 0) > 0
     if not paid_full:
         return False
@@ -192,10 +398,19 @@ def is_order_verified_closed(asg: Assignment, logs: list[AssignmentLog] | None =
     return False
 
 
+def get_display_status(asg: Assignment, logs: list[AssignmentLog], for_client: bool = False) -> str:
+    bal = max(float(asg.quoted_cost_kes or 0) - float(asg.amount_paid_kes or 0), 0.0)
+    if for_client and asg.status != "Completed" and has_client_accepted_work(logs) and bal > 0:
+        return "Accepted - Payment Pending"
+    return asg.status or "Pending"
+
+
 def get_status_badge_color(status: str | None) -> str:
     st = (status or "").strip().lower()
     if st == "completed":
         return "positive"
+    if "accepted - payment pending" in st:
+        return "deep-purple"
     if st == "awaiting client acceptance":
         return "teal"
     if st == "under review":
@@ -210,11 +425,6 @@ def get_status_badge_color(status: str | None) -> str:
 
 
 def get_rated_tenants(db) -> dict[int, str]:
-    """
-    Returns tenant_id -> formatted badge label sorted highest verified rating first.
-    ONLY orders paid & accepted inside AcadFlow count toward star ratings, completed count,
-    and the 'Top Rated Agency' badge.
-    """
     tenants = db.query(Tenant).filter(Tenant.status != "Suspended").all()
     reviews = db.query(ClientReview).all()
     all_asgs = db.query(Assignment).all()
@@ -241,14 +451,14 @@ def get_rated_tenants(db) -> dict[int, str]:
         done_cnt = completed_by_tenant.get(t.id, 0)
         if ratings:
             avg = sum(ratings) / len(ratings)
-            top_badge = " | 🏆 Top Rated Agency" if (avg >= 4.5 and len(ratings) >= 2) else ""
+            top_badge = " | Top Rated Agency" if (avg >= 4.5 and len(ratings) >= 2) else ""
             label = (
-                f"{t.business_name} — ⭐ {avg:.1f}/5 ({len(ratings)} verified review{'s' if len(ratings) != 1 else ''}, "
+                f"{t.business_name} — {avg:.1f}/5 ({len(ratings)} verified review{'s' if len(ratings) != 1 else ''}, "
                 f"{done_cnt} verified order{'s' if done_cnt != 1 else ''}){top_badge}"
             )
             ranked.append((avg, len(ratings), done_cnt, t.business_name.lower(), t.id, label))
         else:
-            label = f"{t.business_name} — ⭐ New Agency ({done_cnt} verified order{'s' if done_cnt != 1 else ''})"
+            label = f"{t.business_name} — New Agency ({done_cnt} verified order{'s' if done_cnt != 1 else ''})"
             ranked.append((-1.0, 0, done_cnt, t.business_name.lower(), t.id, label))
 
     ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
@@ -256,12 +466,11 @@ def get_rated_tenants(db) -> dict[int, str]:
 
 
 def get_active_announcements(db) -> list[PlatformAnnouncement]:
-    """Returns active announcements posted within the last 72 hours."""
-    cutoff = datetime.utcnow() - timedelta(hours=72)
+    cutoff = utcnow_naive() - timedelta(hours=72)
     return (
         db.query(PlatformAnnouncement)
         .filter(
-            PlatformAnnouncement.is_active == True,
+            PlatformAnnouncement.is_active == True,  # noqa: E712
             PlatformAnnouncement.created_at >= cutoff,
         )
         .order_by(PlatformAnnouncement.id.desc())
@@ -288,7 +497,7 @@ def execute_daraja_stk_push(
     webhook_token = os.getenv("DARAJA_WEBHOOK_TOKEN", "").strip()
     callback_url = f"{webhook_base}/api/payments/daraja-callback?token={webhook_token}"
 
-    timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    timestamp = utcnow_naive().strftime("%Y%m%d%H%M%S")
     password = base64.b64encode(f"{shortcode}{passkey}{timestamp}".encode("utf-8")).decode("utf-8")
     formatted_phone = normalize_kenyan_phone(phone)
 
@@ -348,10 +557,6 @@ def send_writer_payout_stk_push(
     writer_name: str,
     amount_kes: float,
 ) -> tuple[bool, str]:
-    """
-    Sends an M-Pesa STK prompt to the Tenant Admin's phone so the agency pays
-    the writer's earned commission (never sent to the client).
-    """
     ck = os.getenv("PLATFORM_DARAJA_CONSUMER_KEY", "").strip() or decrypt_secret(tenant.daraja_consumer_key)
     cs = os.getenv("PLATFORM_DARAJA_CONSUMER_SECRET", "").strip() or decrypt_secret(tenant.daraja_consumer_secret)
     pk = os.getenv("PLATFORM_DARAJA_PASSKEY", "").strip() or decrypt_secret(tenant.daraja_passkey)
@@ -434,14 +639,14 @@ def render_terms_and_privacy_content() -> None:
 
         sections = [
             (
-                "1. Escrow-Powered Payment Protection",
+                "1. Escrow-Powered Payment Protection & Auto-Release",
                 "verified_user",
                 "text-emerald-700",
                 "bg-emerald-50 border-emerald-200",
                 [
                     "All M-Pesa payments initiated inside AcadFlow are held securely in Escrow while your assignment is drafted, quality-checked by the agency, and delivered.",
-                    "Escrow funds are only released when you explicitly click 'Accept Work & Release Escrow' after inspecting your deliverables (or upon formal Super Admin dispute resolution).",
-                    "If an agency fails to deliver or does not meet the agreed initial brief, held escrow funds can be frozen and reviewed by the Super Admin Helpline.",
+                    "Escrow funds are released when you click 'Accept Work & Release Escrow', or automatically after the configurable post-delivery review window (default 72 hours) if no revision or Helpline dispute is raised.",
+                    "If a dispute is escalated to the Super Admin Helpline, Escrow can be frozen until an official split or refund ruling is issued.",
                 ],
             ),
             (
@@ -467,14 +672,14 @@ def render_terms_and_privacy_content() -> None:
                 ],
             ),
             (
-                "4. Post-Submission Scope Changes & Additional Charges",
+                "4. Post-Submission Scope Changes, Revision Limits & Additional Charges",
                 "edit_note",
                 "text-purple-700",
                 "bg-purple-50 border-purple-200",
                 [
                     "Clients may update assignment instructions inside the Workspace (highlighted in purple for immediate visibility to both the Tenant and Writer).",
-                    "Minor clarifications aligned with the original rubric are covered under standard revisions.",
-                    "New major changes requested after the assignment has been worked on or submitted to the client (such as changing the research topic, adding new chapters/datasets, or altering core methodology) will be subject to additional charges quoted by the Tenant.",
+                    "Each order includes a set number of free revisions (default 2) aligned with the original rubric.",
+                    "New major changes requested after work has started/submitted, or revisions beyond the included limit, are subject to an Escrow Scope-Change Top-Up quoted by the Tenant before updated instructions unlock for the Writer.",
                 ],
             ),
             (
@@ -494,7 +699,7 @@ def render_terms_and_privacy_content() -> None:
                 "text-slate-700",
                 "bg-slate-50 border-slate-200",
                 [
-                    "All writer submissions pass through a mandatory Tenant Admin quality gate before unlocking in the Client Portal.",
+                    "All writer submissions pass through a mandatory Pre-Submission QA Gate and Tenant Admin quality review before unlocking in the Client Portal.",
                     "Clients should verify originality reports and formatting requirements before accepting deliverables. Deliverables are provided as research and reference assistance.",
                 ],
             ),
@@ -505,7 +710,7 @@ def render_terms_and_privacy_content() -> None:
                 "bg-teal-50 border-teal-200",
                 [
                     "If a dispute arises regarding delayed delivery, unresponsive agency support, or unresolved quality concerns on an in-app Escrow order, clients can file an official complaint directly with the Super Admin via the Helpline tab.",
-                    "Super Admins review the immutable Interaction Timeline, purple instruction updates, uploaded files, and M-Pesa ledger to issue a binding resolution.",
+                    "Super Admins can freeze held Escrow and issue a Full Refund, 100% Agency Release, or 50/50 Split Settlement based on the immutable Interaction Timeline.",
                 ],
             ),
         ]
@@ -530,7 +735,7 @@ def login_page() -> None:
             ui.navigate.to("/superadmin")
             return
         if nicegui_app.storage.user.get("tenant_id"):
-            ui.navigate.to("/")
+            ui.navigate.to("/dashboard")
             return
 
     db = SessionLocal()
@@ -619,7 +824,7 @@ def login_page() -> None:
                             nicegui_app.storage.user["business_name"] = tenant.business_name
                             nicegui_app.storage.user["tier"] = tenant.tier
                             ui.notify(f"Welcome back, {user.full_name}!", type="positive")
-                            ui.navigate.to("/")
+                            ui.navigate.to("/dashboard")
                         finally:
                             db.close()
 
@@ -628,7 +833,7 @@ def login_page() -> None:
                         "w-full py-2.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800"
                     )
 
-                # --- TAB 2: PUBLIC SERVICES MARKETPLACE DIRECTORY (ALL TENANTS) ---
+                # --- TAB 2: PUBLIC SERVICES MARKETPLACE DIRECTORY ---
                 with ui.tab_panel(services_tab).classes("p-0 gap-3"):
                     with ui.row().classes("w-full items-center justify-between gap-2 mb-2"):
                         with ui.column().classes("gap-0"):
@@ -802,7 +1007,7 @@ def login_page() -> None:
                                 business_name=biz_name_in.value.strip(),
                                 tier="Starter",
                                 status="Trial",
-                                trial_ends_at=datetime.utcnow() + timedelta(days=14),
+                                trial_ends_at=utcnow_naive() + timedelta(days=14),
                             )
                             db.add(new_tenant)
                             db.flush()
@@ -845,6 +1050,10 @@ def superadmin_page() -> None:
         clear_session_and_redirect()
         return
 
+    nicegui_app.storage.user.pop("tenant_id", None)
+    nicegui_app.storage.user.pop("business_name", None)
+    nicegui_app.storage.user.pop("tier", None)
+
     full_name = nicegui_app.storage.user.get("full_name", "Super Admin")
 
     with ui.header().classes("bg-slate-950 text-white px-6 py-3 flex items-center justify-between shadow-sm"):
@@ -878,7 +1087,7 @@ def superadmin_page() -> None:
                 nicegui_app.storage.user["tier"] = t.tier
             finally:
                 db.close()
-            ui.navigate.to(f"/?tenant_id={tid_int}")
+            ui.navigate.to(f"/dashboard?tenant_id={tid_int}")
 
         with ui.tab_panels(sa_tabs, value=sa_tenants_tab).classes("w-full bg-transparent p-0"):
             # --- SA Tab 1: Agencies & Lifecycle Control ---
@@ -889,6 +1098,7 @@ def superadmin_page() -> None:
                     sa_t_box.clear()
                     db = SessionLocal()
                     try:
+                        run_escrow_auto_release_check(db)
                         tenants = db.query(Tenant).order_by(Tenant.id.desc()).all()
                         users = db.query(User).all()
                         assignments = db.query(Assignment).all()
@@ -927,7 +1137,7 @@ def superadmin_page() -> None:
                                             business_name=t_biz.value.strip(),
                                             tier=t_tier.value,
                                             status="Active",
-                                            subscription_ends_at=datetime.utcnow() + timedelta(days=30),
+                                            subscription_ends_at=utcnow_naive() + timedelta(days=30),
                                         )
                                         db.add(nt)
                                         db.flush()
@@ -973,7 +1183,7 @@ def superadmin_page() -> None:
                                 {"name": "orders_count", "label": "Orders", "field": "orders_count", "align": "right"},
                                 {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                             ]
-                            table = ui.table(columns=columns, rows=rows, row_key="id", pagination=10).classes("w-full flat")
+                            table = ui.table(columns=columns, rows=rows, row_key="id", pagination={"rowsPerPage": 10}).classes("w-full flat")
 
                             def toggle_tenant_status(tid: int) -> None:
                                 db = SessionLocal()
@@ -998,8 +1208,8 @@ def superadmin_page() -> None:
                                 </q-td>
                                 """,
                             )
-                            table.on("inspect", lambda e: inspect_tenant(e.args["id"]))
-                            table.on("toggle", lambda e: toggle_tenant_status(e.args["id"]))
+                            table.on("inspect", lambda e: inspect_tenant(_row_from_event(e)["id"]))
+                            table.on("toggle", lambda e: toggle_tenant_status(_row_from_event(e)["id"]))
 
                 render_sa_tenants()
 
@@ -1043,8 +1253,8 @@ def superadmin_page() -> None:
                                 {"name": "agency", "label": "Workspace", "field": "agency", "align": "left", "sortable": True},
                                 {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                             ]
-                            ut = ui.table(columns=cols, rows=rows, row_key="id", pagination=12).classes("w-full flat")
-                            u_search.bind_value(ut, "filter")
+                            ut = ui.table(columns=cols, rows=rows, row_key="id", pagination={"rowsPerPage": 12}).classes("w-full flat")
+                            _bind_table_search(u_search, ut)
 
                             def confirm_sa_delete_user(uid: int) -> None:
                                 db = SessionLocal()
@@ -1093,11 +1303,11 @@ def superadmin_page() -> None:
                                 </q-td>
                                 """,
                             )
-                            ut.on("del_user", lambda e: confirm_sa_delete_user(e.args["id"]))
+                            ut.on("del_user", lambda e: confirm_sa_delete_user(_row_from_event(e)["id"]))
 
                 render_sa_users()
 
-            # --- SA Tab 3: Support & Client Helpline Desk ---
+            # --- SA Tab 3: Support & Client Helpline Desk (With Escrow Freeze & Split-Settlement) ---
             with ui.tab_panel(sa_tickets_tab).classes("p-0"):
                 sa_tk_box = ui.column().classes("w-full gap-4")
 
@@ -1106,8 +1316,118 @@ def superadmin_page() -> None:
                     db = SessionLocal()
                     try:
                         tickets = db.query(SupportTicket).order_by(SupportTicket.id.desc()).all()
+                        ticket_extra = {}
+                        try:
+                            rows = db.execute(text("SELECT id, assignment_id, resolution_split FROM support_tickets")).fetchall()
+                            for r in rows:
+                                ticket_extra[int(r[0])] = {"assignment_id": r[1], "resolution_split": r[2]}
+                        except Exception:
+                            pass
+
+                        asg_lookup = {}
+                        for a in db.query(Assignment).all():
+                            meta = get_asg_v2_meta(db, a.id)
+                            entry = {
+                                "id": a.id,
+                                "ref_number": a.ref_number,
+                                "amount_paid_kes": float(a.amount_paid_kes or 0),
+                                "status": a.status,
+                                "escrow_frozen": meta["escrow_frozen"],
+                            }
+                            asg_lookup[a.id] = entry
+                            if a.ref_number:
+                                asg_lookup[a.ref_number] = entry
                     finally:
                         db.close()
+
+                    def apply_escrow_ruling(ticket_id: int, linked_asg_id: int, mode: str) -> None:
+                        db = SessionLocal()
+                        try:
+                            tk_item = db.query(SupportTicket).filter(SupportTicket.id == ticket_id).first()
+                            asg_item = db.query(Assignment).filter(Assignment.id == linked_asg_id).first()
+                            if not tk_item or not asg_item:
+                                ui.notify("Linked assignment not found.", type="warning")
+                                return
+
+                            escrow_amt = float(asg_item.amount_paid_kes or 0)
+                            if mode == "freeze":
+                                update_asg_v2_meta(db, asg_item.id, escrow_frozen=True)
+                                db.add(
+                                    AssignmentLog(
+                                        tenant_id=asg_item.tenant_id,
+                                        assignment_id=asg_item.id,
+                                        actor_name=full_name,
+                                        action_note=f"SUPER ADMIN FROZE ESCROW (Ticket #{ticket_id}): Auto-release & closure locked pending ruling.",
+                                    )
+                                )
+                                db.commit()
+                                ui.notify("Escrow frozen! Auto-release and order closure paused.", type="warning")
+                                render_sa_tickets()
+                                return
+
+                            if mode == "unfreeze":
+                                update_asg_v2_meta(db, asg_item.id, escrow_frozen=False)
+                                db.add(
+                                    AssignmentLog(
+                                        tenant_id=asg_item.tenant_id,
+                                        assignment_id=asg_item.id,
+                                        actor_name=full_name,
+                                        action_note=f"SUPER ADMIN UNFROZE ESCROW (Ticket #{ticket_id})",
+                                    )
+                                )
+                                db.commit()
+                                ui.notify("Escrow unfrozen.", type="positive")
+                                render_sa_tickets()
+                                return
+
+                            if mode == "refund_client":
+                                asg_item.status = "Cancelled"
+                                asg_item.amount_paid_kes = 0.0
+                                ruling_txt = f"100% Full Refund of KES {escrow_amt:,.0f} awarded to Client. Order Cancelled."
+                            elif mode == "release_tenant":
+                                asg_item.status = "Completed"
+                                asg_item.completed_at = utcnow_naive()
+                                ruling_txt = f"100% of Escrow (KES {escrow_amt:,.0f}) released to Agency. Order Completed."
+                            else:
+                                half = escrow_amt / 2.0
+                                asg_item.amount_paid_kes = half
+                                asg_item.status = "Completed"
+                                asg_item.completed_at = utcnow_naive()
+                                ruling_txt = f"50/50 Split Settlement — KES {half:,.0f} refunded to Client & KES {half:,.0f} released to Agency."
+
+                            update_asg_v2_meta(db, asg_item.id, escrow_frozen=False)
+                            try:
+                                db.execute(
+                                    text("UPDATE support_tickets SET resolution_split = :sp WHERE id = :tid"),
+                                    {"sp": mode, "tid": ticket_id},
+                                )
+                            except Exception:
+                                pass
+
+                            tk_item.admin_reply = f"{ruling_txt} {tk_item.admin_reply or ''}".strip()
+                            tk_item.status = "Resolved"
+                            db.add(
+                                AssignmentLog(
+                                    tenant_id=asg_item.tenant_id,
+                                    assignment_id=asg_item.id,
+                                    actor_name=full_name,
+                                    action_note=f"SUPER ADMIN DISPUTE RULING (Ticket #{ticket_id}): {ruling_txt}",
+                                )
+                            )
+                            client_u = db.query(User).filter(User.id == asg_item.client_id).first()
+                            if client_u:
+                                log_email_event(
+                                    db,
+                                    asg_item.tenant_id,
+                                    client_u.email,
+                                    f"Super Admin Ruling — Ticket #{ticket_id} ({asg_item.ref_number})",
+                                    tk_item.admin_reply,
+                                )
+                            db.commit()
+                            ui.notify("Dispute ruling applied & Ticket resolved!", type="positive")
+                            render_sa_tickets()
+                        finally:
+                            db.close()
 
                     with sa_tk_box:
                         with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
@@ -1117,14 +1437,64 @@ def superadmin_page() -> None:
                             for tk in tickets:
                                 is_client_complaint = "[CLIENT HELPLINE" in (tk.subject or "").upper()
                                 card_bg = "bg-rose-50/40 border-rose-200" if is_client_complaint else "bg-slate-50 border-slate-200"
+
+                                extra = ticket_extra.get(tk.id, {})
+                                linked_info = asg_lookup.get(extra.get("assignment_id"))
+                                if not linked_info and "Order: " in (tk.subject or ""):
+                                    ref_guess = (tk.subject.split("Order: ")[1]).split(" ")[0].split("—")[0].strip()
+                                    linked_info = asg_lookup.get(ref_guess)
+
                                 with ui.card().classes(f"w-full p-4 mb-3 border shadow-none {card_bg}"):
-                                    with ui.row().classes("w-full items-center justify-between mb-1"):
-                                        with ui.row().classes("items-center gap-2"):
+                                    with ui.row().classes("w-full items-center justify-between mb-1 flex-wrap gap-2"):
+                                        with ui.row().classes("items-center gap-2 flex-wrap"):
                                             if is_client_complaint:
                                                 ui.badge("CLIENT COMPLAINT", color="negative").classes("text-[10px] font-bold")
+                                            if linked_info and linked_info["escrow_frozen"]:
+                                                ui.badge("ESCROW FROZEN", color="red-10").classes("text-[10px] font-bold")
+                                            if extra.get("resolution_split"):
+                                                ui.badge(f"SETTLED: {extra['resolution_split'].upper()}", color="indigo").classes("text-[10px] font-bold")
                                             ui.label(f"#{tk.id} • {tk.business_name} — {tk.subject}").classes("font-bold text-sm text-slate-900")
                                         ui.badge(tk.status, color="emerald" if tk.status == "Resolved" else "amber")
+
                                     ui.label(tk.description or "").classes("text-sm text-slate-700 mb-2 whitespace-pre-line")
+
+                                    if linked_info:
+                                        linked_asg_id = linked_info["id"]
+                                        is_frozen = linked_info["escrow_frozen"]
+                                        with ui.row().classes("w-full items-center justify-between bg-white border border-slate-300 p-2.5 rounded-lg mb-2 flex-wrap gap-2"):
+                                            ui.label(
+                                                f"Linked Escrow Order: {linked_info['ref_number']} • Paid/Held: KES {linked_info['amount_paid_kes']:,.0f} • Status: {linked_info['status']}"
+                                            ).classes("text-xs font-semibold text-slate-800")
+                                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                                if not is_frozen:
+                                                    ui.button(
+                                                        "Freeze Escrow",
+                                                        icon="ac_unit",
+                                                        on_click=lambda tid=tk.id, aid=linked_asg_id: apply_escrow_ruling(tid, aid, "freeze"),
+                                                    ).props("dense unelevated color=red-9").classes("text-xs")
+                                                else:
+                                                    ui.button(
+                                                        "Unfreeze Escrow",
+                                                        icon="lock_open",
+                                                        on_click=lambda tid=tk.id, aid=linked_asg_id: apply_escrow_ruling(tid, aid, "unfreeze"),
+                                                    ).props("dense outline color=blue-grey").classes("text-xs")
+
+                                                ui.button(
+                                                    "Full Refund to Client",
+                                                    icon="undo",
+                                                    on_click=lambda tid=tk.id, aid=linked_asg_id: apply_escrow_ruling(tid, aid, "refund_client"),
+                                                ).props("dense unelevated color=deep-orange").classes("text-xs")
+                                                ui.button(
+                                                    "Release 100% to Tenant",
+                                                    icon="verified",
+                                                    on_click=lambda tid=tk.id, aid=linked_asg_id: apply_escrow_ruling(tid, aid, "release_tenant"),
+                                                ).props("dense unelevated color=positive").classes("text-xs")
+                                                ui.button(
+                                                    "50/50 Split Settlement",
+                                                    icon="call_split",
+                                                    on_click=lambda tid=tk.id, aid=linked_asg_id: apply_escrow_ruling(tid, aid, "split_50_50"),
+                                                ).props("dense unelevated color=indigo").classes("text-xs")
+
                                     reply_in = ui.input("Super Admin Resolution / Reply", value=tk.admin_reply or "").props("outlined dense bg-color=white").classes("w-full mb-2")
 
                                     with ui.row().classes("items-center gap-2"):
@@ -1135,6 +1505,20 @@ def superadmin_page() -> None:
                                                 if item:
                                                     item.admin_reply = (inp.value or "").strip()
                                                     item.status = "Resolved"
+                                                    if item.tenant_id:
+                                                        tenant_clients = db.query(User).filter(
+                                                            User.tenant_id == item.tenant_id,
+                                                            func.lower(User.role) == "client",
+                                                        ).all()
+                                                        for cu in tenant_clients:
+                                                            if cu.email and cu.email.lower() in (item.description or "").lower():
+                                                                log_email_event(
+                                                                    db,
+                                                                    item.tenant_id,
+                                                                    cu.email,
+                                                                    f"Super Admin Helpline Ruling — Ticket #{ticket_id}",
+                                                                    item.admin_reply,
+                                                                )
                                                     db.commit()
                                                     ui.notify(f"Resolution sent & Ticket #{ticket_id} marked Resolved!", type="positive")
                                                     render_sa_tickets()
@@ -1241,7 +1625,7 @@ def superadmin_page() -> None:
 
                 render_sa_plans()
 
-            # --- SA Tab 5: Broadcasts (72-hour auto-expiry + Delete) & Email Logs ---
+            # --- SA Tab 5: Broadcasts & Email Logs ---
             with ui.tab_panel(sa_comms_tab).classes("p-0 gap-6"):
                 sa_cm_box = ui.column().classes("w-full gap-6")
 
@@ -1250,11 +1634,11 @@ def superadmin_page() -> None:
                     db = SessionLocal()
                     try:
                         anns = db.query(PlatformAnnouncement).order_by(PlatformAnnouncement.id.desc()).limit(25).all()
-                        emails = db.query(EmailNotificationLog).order_by(EmailNotificationLog.id.desc()).limit(25).all()
+                        emails = db.query(EmailNotificationLog).order_by(EmailNotificationLog.id.desc()).limit(35).all()
                     finally:
                         db.close()
 
-                    now = datetime.utcnow()
+                    now = utcnow_naive()
 
                     with sa_cm_box:
                         with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
@@ -1273,7 +1657,7 @@ def superadmin_page() -> None:
                                                 title=ann_title.value.strip(),
                                                 message=ann_msg.value.strip(),
                                                 is_active=True,
-                                                created_at=datetime.utcnow(),
+                                                created_at=utcnow_naive(),
                                             )
                                         )
                                         db.commit()
@@ -1307,7 +1691,7 @@ def superadmin_page() -> None:
                                                 if item:
                                                     item.is_active = not item.is_active
                                                     if item.is_active:
-                                                        item.created_at = datetime.utcnow()
+                                                        item.created_at = utcnow_naive()
                                                     db.commit()
                                                     render_sa_comms()
                                             finally:
@@ -1332,7 +1716,7 @@ def superadmin_page() -> None:
                                         ui.button("Delete", icon="delete", on_click=delete_ann).props("dense unelevated color=negative text-color=white")
 
                         with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
-                            ui.label("Recent Platform Notification Logs").classes("text-base font-bold text-slate-900 mb-3")
+                            ui.label("Recent Platform Email Notification Logs").classes("text-base font-bold text-slate-900 mb-3")
                             for em in emails:
                                 ui.label(f"[{em.delivery_status}] To: {em.recipient_email} — {em.subject}").classes("text-xs text-slate-600 py-1 border-b border-slate-100")
 
@@ -1343,6 +1727,7 @@ def superadmin_page() -> None:
 # 3. TENANT WORKSPACE (Admin <-> Staff/Writers <-> Clients)
 # ---------------------------------------------------------------------------
 @ui.page("/")
+@ui.page("/dashboard")
 def dashboard_page(tenant_id: int | None = None) -> None:
     apply_theme()
     user_id = nicegui_app.storage.user.get("user_id")
@@ -1393,16 +1778,37 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 ws_body.clear()
                 db = SessionLocal()
                 try:
+                    run_escrow_auto_release_check(db)
                     asg = db.query(Assignment).filter(Assignment.id == int(assignment_id)).first()
                     if not asg:
                         with ws_body:
                             ui.label("Assignment not found.").classes("text-sm text-red-600")
                         return
+                    asg_id = asg.id
                     asg_tid = asg.tenant_id
+                    asg_ref = asg.ref_number or f"AF-{asg_id}"
+                    asg_title = asg.title or ""
+                    asg_desc = asg.description or ""
+                    asg_status = asg.status or "Pending"
+                    asg_client_id = asg.client_id
+                    asg_staff_id = asg.staff_id
+                    asg_quoted = float(asg.quoted_cost_kes or 0)
+                    asg_paid = float(asg.amount_paid_kes or 0)
+                    asg_deadline = asg.deadline
+                    meta = get_asg_v2_meta(db, asg_id)
+
+                    bal_check = max(asg_quoted - asg_paid, 0.0)
+                    if meta["scope_change_kes"] > 0 and not meta["scope_change_paid"] and bal_check <= 0:
+                        update_asg_v2_meta(db, asg_id, scope_change_paid=True)
+                        db.commit()
+                        meta["scope_change_paid"] = True
+
                     all_tenant_users = db.query(User).filter(User.tenant_id == asg_tid).all()
                     phone_map = get_user_phone_map(db, asg_tid)
-                    client_user = next((u for u in all_tenant_users if u.id == asg.client_id), None)
-                    client_phone = phone_map.get(asg.client_id, "") if asg.client_id else ""
+                    client_user = next((u for u in all_tenant_users if u.id == asg_client_id), None)
+                    client_name = client_user.full_name if client_user else ""
+                    client_email = client_user.email if client_user else ""
+                    client_phone = phone_map.get(asg_client_id, "") if asg_client_id else ""
 
                     writers = {
                         u.id: u.full_name
@@ -1414,24 +1820,26 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         for u in all_tenant_users
                         if (u.role or "").strip().lower() == "writer"
                     }
-                    docs = db.query(AssignmentDocument).filter(AssignmentDocument.assignment_id == asg.id).order_by(AssignmentDocument.id.desc()).all()
-                    msgs = db.query(AssignmentMessage).filter(AssignmentMessage.assignment_id == asg.id).order_by(AssignmentMessage.id.asc()).all()
-                    logs = db.query(AssignmentLog).filter(AssignmentLog.assignment_id == asg.id).order_by(AssignmentLog.id.desc()).all()
-                    review = db.query(ClientReview).filter(ClientReview.assignment_id == asg.id).first()
+                    docs = db.query(AssignmentDocument).filter(AssignmentDocument.assignment_id == asg_id).order_by(AssignmentDocument.id.desc()).all()
+                    msgs = db.query(AssignmentMessage).filter(AssignmentMessage.assignment_id == asg_id).order_by(AssignmentMessage.id.asc()).all()
+                    logs = db.query(AssignmentLog).filter(AssignmentLog.assignment_id == asg_id).order_by(AssignmentLog.id.desc()).all()
+                    review = db.query(ClientReview).filter(ClientReview.assignment_id == asg_id).first()
+                    writer_payout_val = compute_writer_payout_kes(asg, meta)
+                    verified_closed = is_order_verified_closed(asg, logs)
+                    display_status = get_display_status(asg, logs, for_client=is_client)
                 finally:
                     db.close()
 
-                paid_amount = float(asg.amount_paid_kes or 0)
-                balance_due = max(float(asg.quoted_cost_kes or 0) - paid_amount, 0.0)
+                balance_due = max(asg_quoted - asg_paid, 0.0)
                 is_paid_in_full = balance_due <= 0.0
-                client_accepted = has_client_accepted_work(logs) or (asg.status == "Completed")
-                is_released_to_client = asg.status in ("Awaiting Client Acceptance", "Completed")
-                verified_closed = is_order_verified_closed(asg, logs)
+                client_accepted = has_client_accepted_work(logs) or (asg_status == "Completed")
+                is_released_to_client = asg_status in ("Awaiting Client Acceptance", "Completed")
+                sla_text, sla_color = get_deadline_sla_info(asg_deadline, asg_status)
+                scope_locked = (meta["scope_change_kes"] > 0) and (not meta["scope_change_paid"])
+
                 writer_deliverables = [
                     d for d in docs if d.doc_category in ("Draft Submission", "Final Deliverable", "Turnitin Report")
                 ]
-
-                # Extract purple client instruction updates from logs so Tenant & Writer always see them clearly
                 instruction_updates = [
                     lg for lg in logs if "CLIENT UPDATED INSTRUCTIONS" in (lg.action_note or "").upper()
                 ]
@@ -1453,26 +1861,71 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     visible_msgs = msgs
 
                 with ws_body:
-                    # Header with highlighted current status badge & Escrow state
                     with ui.row().classes("w-full items-start justify-between gap-3"):
                         with ui.column().classes("gap-1 flex-1"):
                             with ui.row().classes("items-center gap-2 flex-wrap"):
-                                ui.label(f"{asg.ref_number} — {asg.title}").classes("text-lg font-bold text-slate-900")
-                                ui.badge(asg.status or "Pending", color=get_status_badge_color(asg.status)).classes("text-xs font-semibold px-2.5 py-0.5")
-                                if paid_amount > 0:
+                                ui.label(f"{asg_ref} — {asg_title}").classes("text-lg font-bold text-slate-900")
+                                ui.badge(display_status, color=get_status_badge_color(display_status)).classes("text-xs font-semibold px-2.5 py-0.5")
+                                ui.badge(f"SLA: {sla_text}", color=sla_color).classes("text-[10px] font-bold")
+                                if meta["escrow_frozen"]:
+                                    ui.badge("ESCROW FROZEN", color="red-10").classes("text-[10px] font-bold")
+                                elif asg_paid > 0:
                                     ui.badge(
-                                        "ESCROW RELEASED" if client_accepted else f"ESCROW HELD: KES {paid_amount:,.0f}",
-                                        color="emerald" if client_accepted else "indigo",
+                                        "ESCROW RELEASED" if asg_status == "Completed" else f"ESCROW HELD: KES {asg_paid:,.0f}",
+                                        color="emerald" if asg_status == "Completed" else "indigo",
                                     ).classes("text-[10px] font-bold")
                                 if client_accepted:
-                                    ui.badge("CLIENT ACCEPTED", color="emerald").classes("text-[10px] font-bold")
+                                    ui.badge(
+                                        "CLIENT ACCEPTED" if is_paid_in_full else "ACCEPTED • PAYMENT PENDING",
+                                        color="emerald" if is_paid_in_full else "deep-purple",
+                                    ).classes("text-[10px] font-bold")
                                 if is_paid_in_full:
                                     ui.badge("PAID IN FULL", color="emerald").classes("text-[10px] font-bold")
                                 else:
                                     ui.badge(f"BALANCE DUE: KES {balance_due:,.0f}", color="red").classes("text-[10px] font-bold")
                         ui.button(icon="close", on_click=workspace_dialog.close).props("flat round dense")
 
-                    # Assignment Instructions Box (Purple styling when updated by client, seen by Tenant & Writer)
+                    if meta["escrow_frozen"]:
+                        with ui.row().classes("w-full items-center gap-2.5 bg-red-100 border-2 border-red-400 text-red-950 p-3 rounded-xl"):
+                            ui.icon("ac_unit", size="22px").classes("text-red-700")
+                            ui.label(
+                                "ESCROW FROZEN BY SUPER ADMIN: Auto-release timer and order completion are locked while a Helpline complaint is under review."
+                            ).classes("text-xs font-bold")
+
+                    if scope_locked:
+                        with ui.row().classes("w-full items-center justify-between bg-purple-100 border-2 border-purple-500 text-purple-950 p-3.5 rounded-xl gap-3"):
+                            with ui.row().classes("items-center gap-2.5 flex-1"):
+                                ui.icon("lock_clock", size="24px").classes("text-purple-700")
+                                with ui.column().classes("gap-0.5"):
+                                    ui.label(f"Scope-Change Escrow Top-Up Required: KES {meta['scope_change_kes']:,.0f}").classes("text-xs font-bold")
+                                    ui.label(
+                                        f"Reason: {meta['scope_change_reason']} • Updated scope instructions remain locked from the Writer until this extra amount is funded into Escrow."
+                                    ).classes("text-[11px]")
+                            if is_client:
+                                ui.button(
+                                    f"Fund KES {meta['scope_change_kes']:,.0f} Escrow Top-Up",
+                                    icon="smartphone",
+                                    on_click=lambda: open_stk_modal(
+                                        {
+                                            "id": asg_id,
+                                            "ref": asg_ref,
+                                            "title": f"Scope Top-Up: {asg_title}",
+                                            "balance": meta["scope_change_kes"],
+                                            "client_phone": client_phone,
+                                            "is_scope_topup": True,
+                                        }
+                                    ),
+                                ).classes("bg-purple-700 text-white text-xs font-semibold")
+
+                    if asg_status == "Awaiting Client Acceptance" and meta["released_to_client_at"] and not client_accepted and not meta["escrow_frozen"]:
+                        deadline_rel = meta["released_to_client_at"] + timedelta(hours=meta["auto_release_hours"])
+                        rem_hrs = max(0, int((deadline_rel - utcnow_naive()).total_seconds() // 3600))
+                        with ui.row().classes("w-full items-center gap-2 bg-teal-50 border border-teal-300 text-teal-950 px-3.5 py-2 rounded-xl"):
+                            ui.icon("timer", size="18px").classes("text-teal-700")
+                            ui.label(
+                                f"Escrow Auto-Release Countdown: Funds automatically release to {business_name} in ~{rem_hrs}h ({deadline_rel.strftime('%Y-%m-%d %H:%M')} UTC) if no revision or Helpline dispute is submitted."
+                            ).classes("text-xs font-medium")
+
                     has_purple_updates = len(instruction_updates) > 0
                     instr_card_cls = (
                         "bg-purple-50 border-2 border-purple-400"
@@ -1488,25 +1941,27 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 )
                                 if has_purple_updates:
                                     ui.badge("UPDATED BY CLIENT", color="purple").classes("text-[10px] font-bold")
+                                if scope_locked:
+                                    ui.badge("TOP-UP PENDING", color="deep-purple").classes("text-[10px] font-bold")
 
-                            if is_client and asg.status != "Cancelled":
+                            if is_client and asg_status != "Cancelled":
                                 def open_edit_instructions_modal() -> None:
                                     with ui.dialog() as instr_dlg, ui.card().classes("w-full max-w-lg p-6 rounded-2xl"):
-                                        ui.label(f"Update Instructions — {asg.ref_number}").classes("text-lg font-bold text-purple-950 mb-1")
+                                        ui.label(f"Update Instructions — {asg_ref}").classes("text-lg font-bold text-purple-950 mb-1")
                                         ui.label(
-                                            "Your updated instructions will appear in purple and notify both the Agency Admin and Assigned Writer immediately."
+                                            "Your updated instructions will appear in purple and trigger immediate email & workspace notifications to the Agency Admin and Assigned Writer."
                                         ).classes("text-xs text-purple-800 bg-purple-50 border border-purple-200 p-2.5 rounded-lg mb-3")
 
-                                        if asg.status in ("Under Review", "Awaiting Client Acceptance", "Completed"):
+                                        if asg_status in ("Under Review", "Awaiting Client Acceptance", "Completed"):
                                             with ui.row().classes("w-full items-center gap-2 bg-amber-50 border border-amber-300 text-amber-950 p-2.5 rounded-lg mb-3"):
                                                 ui.icon("warning", size="18px").classes("text-amber-700")
                                                 ui.label(
-                                                    "Note: Work has already been submitted/reviewed. Major scope changes after submission may attract additional charges from the agency."
+                                                    "Note: Work has already been submitted/reviewed. Major scope changes after submission may require funding a Scope-Change Escrow Top-Up quoted by the agency."
                                                 ).classes("text-xs font-medium")
 
                                         updated_instr_in = ui.textarea(
                                             "Updated Assignment Instructions",
-                                            value=asg.description or "",
+                                            value=asg_desc,
                                         ).props("outlined dense rows=6").classes("w-full mb-4")
 
                                         def save_updated_instructions() -> None:
@@ -1516,11 +1971,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                 return
                                             db = SessionLocal()
                                             try:
-                                                item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                                item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                                 if not item:
                                                     return
                                                 item.description = new_txt
-                                                stamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+                                                stamp = utcnow_naive().strftime("%Y-%m-%d %H:%M")
                                                 db.add(
                                                     AssignmentLog(
                                                         tenant_id=asg_tid,
@@ -1529,7 +1984,6 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                         action_note=f"CLIENT UPDATED INSTRUCTIONS ({stamp}): {new_txt}",
                                                     )
                                                 )
-                                                # Post purple-visible notice in both Client-Agency and Team channels so Tenant & Writer both see it
                                                 db.add(
                                                     AssignmentMessage(
                                                         tenant_id=asg_tid,
@@ -1550,8 +2004,27 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                         message_text=f"[CLIENT UPDATED INSTRUCTIONS] {new_txt}",
                                                     )
                                                 )
+                                                admins = db.query(User).filter(User.tenant_id == asg_tid, func.lower(User.role) == "admin").all()
+                                                for adm in admins:
+                                                    log_email_event(
+                                                        db,
+                                                        asg_tid,
+                                                        adm.email,
+                                                        f"Purple Instruction Update — {item.ref_number}",
+                                                        f"Client {full_name} updated instructions on '{item.title}':\n\n{new_txt}",
+                                                    )
+                                                if item.staff_id:
+                                                    w_u = db.query(User).filter(User.id == item.staff_id).first()
+                                                    if w_u:
+                                                        log_email_event(
+                                                            db,
+                                                            asg_tid,
+                                                            w_u.email,
+                                                            f"Purple Instruction Update — {item.ref_number}",
+                                                            f"Client {full_name} updated instructions on '{item.title}':\n\n{new_txt}",
+                                                        )
                                                 db.commit()
-                                                ui.notify("Instructions updated in purple for the Tenant & Writer!", type="positive")
+                                                ui.notify("Instructions updated in purple & email alerts queued for Tenant & Writer!", type="positive")
                                                 instr_dlg.close()
                                                 render_orders()
                                                 refresh_workspace()
@@ -1569,13 +2042,18 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     on_click=open_edit_instructions_modal,
                                 ).props("dense unelevated color=purple").classes("text-xs font-semibold")
 
-                        ui.label(asg.description or "No brief provided.").classes(
-                            "text-sm font-medium text-purple-900 whitespace-pre-line"
-                            if has_purple_updates
-                            else "text-xs text-slate-600 whitespace-pre-line"
-                        )
+                        if is_writer and scope_locked:
+                            ui.label(
+                                "New client scope-change updates are temporarily locked until the Client completes the pending Escrow top-up."
+                            ).classes("text-xs font-semibold text-purple-900 bg-purple-100 p-2.5 rounded-lg")
+                        else:
+                            ui.label(asg_desc or "No brief provided.").classes(
+                                "text-sm font-medium text-purple-900 whitespace-pre-line"
+                                if has_purple_updates
+                                else "text-xs text-slate-600 whitespace-pre-line"
+                            )
 
-                        if instruction_updates:
+                        if instruction_updates and not (is_writer and scope_locked):
                             with ui.column().classes("w-full gap-1.5 mt-2 pt-2 border-t border-purple-200"):
                                 ui.label("Client Instruction Update History (Visible to Tenant & Writer):").classes("text-[11px] font-bold text-purple-800")
                                 for upd in instruction_updates[:3]:
@@ -1584,7 +2062,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         "text-xs font-semibold text-purple-900 bg-purple-100/80 border border-purple-300 rounded px-2.5 py-1 whitespace-pre-line"
                                     )
 
-                    # Prominent Escrow & Platform Protection Banner on EVERY order
+                    escrow_summary_txt = (
+                        "Released upon Client Acceptance"
+                        if asg_status == "Completed"
+                        else f"KES {asg_paid:,.0f} held in Escrow (Auto-release window: {meta['auto_release_hours']}h)"
+                    )
                     with ui.row().classes("w-full items-center gap-2.5 bg-indigo-50 border border-indigo-200 text-indigo-950 px-3.5 py-2.5 rounded-xl"):
                         ui.icon("shield", size="20px").classes("text-indigo-700")
                         with ui.column().classes("gap-0 flex-1"):
@@ -1592,22 +2074,21 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 "Payments made outside AcadFlow are not eligible for dispute resolution, quality refunds, or Turnitin verification."
                             ).classes("text-xs font-bold text-indigo-950")
                             ui.label(
-                                f"Escrow Status: {'Released upon Client Acceptance' if client_accepted else f'KES {paid_amount:,.0f} safely held in Escrow until Client clicks Accept Work'} • Verified completed orders power agency ratings & badges."
+                                f"Escrow Status: {escrow_summary_txt} • Revisions Used: {meta['revisions_used']}/{meta['revision_limit']}."
                             ).classes("text-[11px] text-indigo-800")
 
-                    # Client Contact Strip visible to Tenant Admin & Super Admin
-                    if (is_tenant_admin or is_superadmin) and client_user:
-                        with ui.row().classes("w-full items-center justify-between bg-blue-50/70 border border-blue-200 px-3.5 py-2 rounded-xl"):
+                    if (is_tenant_admin or is_superadmin) and client_name:
+                        with ui.row().classes("w-full items-center justify-between bg-blue-50/70 border border-blue-200 px-3.5 py-2 rounded-xl flex-wrap gap-2"):
                             with ui.row().classes("items-center gap-3 flex-wrap text-xs text-slate-800"):
                                 ui.icon("contact_phone", size="18px").classes("text-blue-700")
-                                ui.label(f"Client: {client_user.full_name}").classes("font-bold")
-                                ui.label(f"Email: {client_user.email}").classes("text-slate-600")
+                                ui.label(f"Client: {client_name}").classes("font-bold")
+                                ui.label(f"Email: {client_email}").classes("text-slate-600")
                                 ui.label(f"Phone: {client_phone or 'Not provided'}").classes("font-semibold text-blue-900")
                             if not is_paid_in_full:
                                 def send_admin_payment_reminder() -> None:
                                     db = SessionLocal()
                                     try:
-                                        item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                        item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                         if not item:
                                             return
                                         db.add(
@@ -1615,7 +2096,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                 tenant_id=asg_tid,
                                                 assignment_id=item.id,
                                                 actor_name=full_name,
-                                                action_note=f"PAYMENT REMINDER SENT to {client_user.full_name} ({client_phone or client_user.email}) for balance KES {balance_due:,.0f}",
+                                                action_note=f"PAYMENT REMINDER SENT to {client_name} ({client_phone or client_email}) for balance KES {balance_due:,.0f}",
                                             )
                                         )
                                         db.add(
@@ -1631,35 +2112,34 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         log_email_event(
                                             db,
                                             asg_tid,
-                                            client_user.email,
+                                            client_email,
                                             f"Payment Reminder — Order {item.ref_number}",
-                                            f"Hello {client_user.full_name}, please complete your escrow payment of KES {balance_due:,.0f} for '{item.title}' inside AcadFlow.",
+                                            f"Hello {client_name}, please complete your escrow payment of KES {balance_due:,.0f} for '{item.title}' inside AcadFlow.",
                                         )
                                         db.commit()
-                                        ui.notify(f"Payment reminder sent to {client_user.full_name}!", type="positive")
+                                        ui.notify(f"Payment reminder sent to {client_name}!", type="positive")
                                         refresh_workspace()
                                     finally:
                                         db.close()
 
                                 ui.button("Send Payment Reminder", icon="notifications_active", on_click=send_admin_payment_reminder).props("dense unelevated color=amber-9").classes("text-xs")
 
-                    # Role-specific action bar
                     if is_writer:
                         writer_allowed_statuses = [
                             s for s in ASSIGNMENT_STATUSES if s not in ("Completed", "Cancelled", "Awaiting Client Acceptance")
                         ]
                         if not writer_allowed_statuses:
                             writer_allowed_statuses = ["In Progress", "Under Review"]
-                        current_w_val = asg.status if asg.status in writer_allowed_statuses else writer_allowed_statuses[-1]
+                        current_w_val = asg_status if asg_status in writer_allowed_statuses else writer_allowed_statuses[-1]
 
-                        with ui.row().classes("w-full items-center justify-between bg-slate-50 p-3 rounded-xl border border-slate-200"):
+                        with ui.row().classes("w-full items-center justify-between bg-slate-50 p-3 rounded-xl border border-slate-200 flex-wrap gap-2"):
                             with ui.row().classes("items-center gap-3"):
                                 w_status_sel = ui.select(writer_allowed_statuses, value=current_w_val, label="Progress Status").props("outlined dense").classes("w-52")
 
                                 def writer_update_status() -> None:
                                     db = SessionLocal()
                                     try:
-                                        item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                        item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                         if not item:
                                             return
                                         if item.status == "Completed":
@@ -1686,24 +2166,33 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         db.close()
 
                                 ui.button("Update / Submit for Approval", icon="send", on_click=writer_update_status).classes("bg-slate-900 text-white text-xs")
-                            ui.label("Deliverables stay gated until Tenant Admin approves.").classes("text-xs text-amber-700 font-medium")
+                            ui.label(f"Your Payout: KES {writer_payout_val:,.0f} • Deliverables stay gated until Tenant Admin approves.").classes("text-xs text-amber-700 font-medium")
 
                     elif is_tenant_admin or is_superadmin:
-                        base_statuses = list(dict.fromkeys([*ASSIGNMENT_STATUSES, "Awaiting Client Acceptance", asg.status])) if asg.status else list(dict.fromkeys([*ASSIGNMENT_STATUSES, "Awaiting Client Acceptance"]))
-                        current_status_val = asg.status if asg.status in base_statuses else base_statuses[0]
-                        safe_writer_val = asg.staff_id if asg.staff_id in writers else None
+                        base_statuses = list(dict.fromkeys([*ASSIGNMENT_STATUSES, "Awaiting Client Acceptance", asg_status]))
+                        current_status_val = asg_status if asg_status in base_statuses else base_statuses[0]
+                        safe_writer_val = asg_staff_id if asg_staff_id in writers else None
 
-                        with ui.row().classes("w-full items-center gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 flex-wrap"):
-                            status_sel = ui.select(base_statuses, value=current_status_val, label="Workflow Status").props("outlined dense").classes("w-52")
-                            writer_sel = ui.select(writers, value=safe_writer_val, label="Assigned Writer").props("outlined dense clearable").classes("w-48")
-                            quote_edit = ui.number("Quote (KES)", value=float(asg.quoted_cost_kes or 0), min=0).props("outlined dense").classes("w-32")
+                        with ui.column().classes("w-full bg-slate-50 p-3.5 rounded-xl border border-slate-200 gap-3"):
+                            with ui.row().classes("w-full items-center gap-2.5 flex-wrap"):
+                                status_sel = ui.select(base_statuses, value=current_status_val, label="Workflow Status").props("outlined dense").classes("w-48")
+                                writer_sel = ui.select(writers, value=safe_writer_val, label="Assigned Writer").props("outlined dense clearable").classes("w-44")
+                                fixed_w_in = ui.number("Fixed Writer KES (Opt)", value=meta["writer_fixed_kes"], min=0).props("outlined dense clearable").classes("w-36")
+                                quote_edit = ui.number("Total Quote (KES)", value=asg_quoted, min=0).props("outlined dense").classes("w-32")
+                                auto_hrs_in = ui.number("Auto-Release (Hrs)", value=meta["auto_release_hours"], min=1, max=720).props("outlined dense").classes("w-32")
+                                rev_lim_in = ui.number("Free Revisions", value=meta["revision_limit"], min=0, max=20).props("outlined dense").classes("w-28")
 
                             def save_workflow(approve_release: bool = False) -> None:
                                 db = SessionLocal()
                                 try:
-                                    item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                    item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                     if not item:
                                         return
+                                    cur_meta = get_asg_v2_meta(db, item.id)
+                                    if cur_meta["escrow_frozen"] and (approve_release or status_sel.value == "Completed"):
+                                        ui.notify("Escrow is FROZEN by Super Admin. Unfreeze via Helpline before closing order.", type="negative")
+                                        return
+
                                     old_status = item.status
                                     old_writer = item.staff_id
                                     old_quote = float(item.quoted_cost_kes or 0)
@@ -1717,7 +2206,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         if accepted_now and bal_now <= 0:
                                             item.status = "Completed"
                                             if not item.completed_at:
-                                                item.completed_at = datetime.utcnow()
+                                                item.completed_at = utcnow_naive()
                                         else:
                                             item.status = "Awaiting Client Acceptance"
                                     else:
@@ -1730,7 +2219,20 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         else:
                                             item.status = status_sel.value
                                             if item.status == "Completed" and not item.completed_at:
-                                                item.completed_at = datetime.utcnow()
+                                                item.completed_at = utcnow_naive()
+
+                                    rel_ts = cur_meta["released_to_client_at"]
+                                    if item.status == "Awaiting Client Acceptance" and old_status != "Awaiting Client Acceptance":
+                                        rel_ts = utcnow_naive()
+
+                                    update_asg_v2_meta(
+                                        db,
+                                        item.id,
+                                        auto_release_hours=int(auto_hrs_in.value or 72),
+                                        revision_limit=int(rev_lim_in.value if rev_lim_in.value is not None else 2),
+                                        writer_fixed_kes=float(fixed_w_in.value) if fixed_w_in.value else None,
+                                        released_to_client_at=rel_ts,
+                                    )
 
                                     item.staff_id = writer_sel.value
                                     if writer_sel.value and writer_sel.value != old_writer:
@@ -1769,11 +2271,67 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 finally:
                                     db.close()
 
-                            ui.button("Save Changes", on_click=lambda: save_workflow(False)).classes("bg-slate-900 text-white text-xs")
-                            if asg.status not in ("Awaiting Client Acceptance", "Completed"):
-                                ui.button("Approve & Release to Client", icon="verified", on_click=lambda: save_workflow(True)).classes("bg-emerald-600 text-white text-xs font-semibold")
+                            def open_scope_quote_modal() -> None:
+                                with ui.dialog() as sq_dlg, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
+                                    ui.label(f"Issue Scope-Change / Urgency Quote — {asg_ref}").classes("text-lg font-bold text-slate-900 mb-1")
+                                    ui.label("Adds an extra KES fee to Escrow. Updated instructions stay locked for the Writer until the Client funds this top-up.").classes("text-xs text-slate-600 mb-3")
+                                    extra_kes_in = ui.number("Additional Charge (KES)", value=1000, min=50).props("outlined dense").classes("w-full mb-3")
+                                    reason_in = ui.textarea("Scope / Urgency Reason", placeholder="e.g., Added extra chapters/tables or rush 12-hour urgency").props("outlined dense rows=3").classes("w-full mb-4")
 
-                        if writer_deliverables and asg.status not in ("Awaiting Client Acceptance", "Completed"):
+                                    def send_scope_quote() -> None:
+                                        extra = float(extra_kes_in.value or 0)
+                                        if extra <= 0 or not (reason_in.value or "").strip():
+                                            ui.notify("Enter a valid KES amount and reason.", type="warning")
+                                            return
+                                        db = SessionLocal()
+                                        try:
+                                            item = db.query(Assignment).filter(Assignment.id == asg_id).first()
+                                            if not item:
+                                                return
+                                            item.quoted_cost_kes = float(item.quoted_cost_kes or 0) + extra
+                                            update_asg_v2_meta(
+                                                db,
+                                                item.id,
+                                                scope_change_kes=extra,
+                                                scope_change_reason=reason_in.value.strip(),
+                                                scope_change_paid=False,
+                                            )
+                                            db.add(
+                                                AssignmentLog(
+                                                    tenant_id=asg_tid,
+                                                    assignment_id=item.id,
+                                                    actor_name=full_name,
+                                                    action_note=f"SCOPE-CHANGE QUOTE ISSUED: +KES {extra:,.0f} ({reason_in.value.strip()}) — Awaiting Client Escrow Top-Up",
+                                                )
+                                            )
+                                            if client_email:
+                                                log_email_event(
+                                                    db,
+                                                    asg_tid,
+                                                    client_email,
+                                                    f"Scope-Change Escrow Top-Up — {item.ref_number}",
+                                                    f"An additional charge of KES {extra:,.0f} was quoted for '{item.title}' ({reason_in.value.strip()}). Please fund Escrow inside AcadFlow.",
+                                                )
+                                            db.commit()
+                                            ui.notify("Scope-change Escrow top-up prompt sent to Client!", type="positive")
+                                            sq_dlg.close()
+                                            render_orders()
+                                            refresh_workspace()
+                                        finally:
+                                            db.close()
+
+                                    with ui.row().classes("w-full justify-end gap-2"):
+                                        ui.button("Cancel", on_click=sq_dlg.close).props("flat")
+                                        ui.button("Send Escrow Top-Up Quote", icon="request_quote", on_click=send_scope_quote).classes("bg-purple-700 text-white")
+                                sq_dlg.open()
+
+                            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                                ui.button("Save Changes", on_click=lambda: save_workflow(False)).classes("bg-slate-900 text-white text-xs")
+                                ui.button("Scope-Change Quote", icon="add_card", on_click=open_scope_quote_modal).props("outline dense color=purple").classes("text-xs font-semibold")
+                                if asg_status not in ("Awaiting Client Acceptance", "Completed"):
+                                    ui.button("Approve & Release to Client", icon="verified", on_click=lambda: save_workflow(True)).classes("bg-emerald-600 text-white text-xs font-semibold")
+
+                        if writer_deliverables and asg_status not in ("Awaiting Client Acceptance", "Completed"):
                             with ui.row().classes("w-full items-center justify-between bg-amber-50 border border-amber-300 p-3 rounded-xl"):
                                 with ui.row().classes("items-center gap-2"):
                                     ui.icon("rate_review", size="22px").classes("text-amber-700")
@@ -1784,7 +2342,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     def send_back_to_writer() -> None:
                                         db = SessionLocal()
                                         try:
-                                            item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                            item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                             if item:
                                                 old_s = item.status
                                                 item.status = "Revision Requested" if "Revision Requested" in ASSIGNMENT_STATUSES else "In Progress"
@@ -1807,22 +2365,27 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.button("Approve Writer Uploads", icon="verified", on_click=lambda: save_workflow(True)).classes("bg-emerald-600 text-white text-xs font-semibold")
 
                     else:
-                        # CLIENT PORTAL WORKSPACE BAR
                         if not is_paid_in_full:
-                            with ui.row().classes("w-full items-center justify-between bg-rose-50 border border-rose-300 p-3.5 rounded-xl"):
+                            banner_bg = "bg-purple-50 border-purple-300" if client_accepted else "bg-rose-50 border-rose-300"
+                            banner_txt = (
+                                f"Assignment Accepted — Payment Pending: KES {balance_due:,.0f}"
+                                if client_accepted
+                                else f"Escrow Balance Due: KES {balance_due:,.0f}"
+                            )
+                            with ui.row().classes(f"w-full items-center justify-between border p-3.5 rounded-xl {banner_bg}"):
                                 with ui.row().classes("items-center gap-2.5"):
-                                    ui.icon("payments", size="22px").classes("text-rose-600")
+                                    ui.icon("payments", size="22px").classes("text-purple-700" if client_accepted else "text-rose-600")
                                     with ui.column().classes("gap-0"):
-                                        ui.label(f"Escrow Balance Due: KES {balance_due:,.0f}").classes("text-xs font-bold text-rose-950")
-                                        ui.label("Funds stay in Escrow until you click Accept Work. Order closes only after acceptance + full payment.").classes("text-[11px] text-rose-800")
+                                        ui.label(banner_txt).classes("text-xs font-bold text-slate-950")
+                                        ui.label("Funds stay in Escrow until you click Accept Work. Order closes only after acceptance + full payment.").classes("text-[11px] text-slate-700")
                                 ui.button(
-                                    f"Pay KES {balance_due:,.0f} into Escrow",
+                                    f"Pay KES {balance_due:,.0f} Now",
                                     icon="smartphone",
                                     on_click=lambda: open_stk_modal(
                                         {
-                                            "id": asg.id,
-                                            "ref": asg.ref_number or f"AF-{asg.id}",
-                                            "title": asg.title,
+                                            "id": asg_id,
+                                            "ref": asg_ref,
+                                            "title": asg_title,
                                             "balance": balance_due,
                                             "client_phone": client_phone,
                                         }
@@ -1831,12 +2394,14 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                         with ui.row().classes("w-full items-center justify-between bg-slate-50 p-3 rounded-xl border border-slate-200 flex-wrap gap-2"):
                             with ui.column().classes("gap-0.5"):
-                                ui.label(f"Current Status: {asg.status} • Escrow Held: KES {paid_amount:,.0f} • Balance Due: KES {balance_due:,.0f}").classes("text-xs font-semibold text-slate-800")
+                                ui.label(
+                                    f"Current Status: {display_status} • Escrow Held: KES {asg_paid:,.0f} • Balance Due: KES {balance_due:,.0f} • Free Revisions: {meta['revisions_used']}/{meta['revision_limit']}"
+                                ).classes("text-xs font-semibold text-slate-800")
                                 if client_accepted and not is_paid_in_full:
-                                    ui.label("Work accepted! Complete your remaining M-Pesa payment above to close this order.").classes("text-xs text-amber-700 font-medium")
+                                    ui.label("Status: Assignment has been accepted, but payment is pending. Complete your M-Pesa payment above to close this order.").classes("text-xs text-purple-800 font-semibold")
                                 elif is_paid_in_full and not client_accepted and is_released_to_client:
                                     ui.label("Escrow funded in full! Click 'Accept Work' once satisfied to release escrow and close this order.").classes("text-xs text-emerald-700 font-medium")
-                                elif asg.status == "Completed":
+                                elif asg_status == "Completed":
                                     ui.label("Order accepted, escrow released, and verified Completed.").classes("text-xs text-emerald-700 font-semibold")
 
                             with ui.row().classes("items-center gap-2"):
@@ -1844,22 +2409,26 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     def accept_work_done() -> None:
                                         db = SessionLocal()
                                         try:
-                                            item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                            item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                             if not item:
+                                                return
+                                            cur_m = get_asg_v2_meta(db, item.id)
+                                            if cur_m["escrow_frozen"]:
+                                                ui.notify("Escrow is currently frozen pending Super Admin Helpline review.", type="warning")
                                                 return
                                             old_s = item.status
                                             bal = max(float(item.quoted_cost_kes or 0) - float(item.amount_paid_kes or 0), 0.0)
                                             if bal <= 0:
                                                 item.status = "Completed"
                                                 if not item.completed_at:
-                                                    item.completed_at = datetime.utcnow()
+                                                    item.completed_at = utcnow_naive()
                                                 action_msg = f"CLIENT ACCEPTED DELIVERABLES & RELEASED ESCROW: Status {old_s} -> Completed (Verified Order Closed)"
                                                 toast_msg = "Work accepted, escrow released, and order verified Completed!"
                                                 toast_type = "positive"
                                             else:
                                                 item.status = "Awaiting Client Acceptance"
-                                                action_msg = f"CLIENT ACCEPTED DELIVERABLES: Awaiting remaining escrow balance of KES {bal:,.0f} before order closes"
-                                                toast_msg = f"Work accepted! Please complete payment of KES {bal:,.0f} to close the order."
+                                                action_msg = f"CLIENT ACCEPTED DELIVERABLES: Accepted - Payment Pending (KES {bal:,.0f} due before order closes)"
+                                                toast_msg = f"Assignment accepted! Payment of KES {bal:,.0f} is pending to close the order."
                                                 toast_type = "warning"
 
                                             db.add(
@@ -1879,30 +2448,58 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                                     ui.button("Accept Work & Release Escrow", icon="check_circle", on_click=accept_work_done).classes("bg-emerald-600 text-white text-xs font-semibold")
 
-                                if asg.status in ("Under Review", "Awaiting Client Acceptance", "Completed"):
+                                if asg_status in ("Under Review", "Awaiting Client Acceptance", "Completed"):
                                     def request_revision() -> None:
                                         db = SessionLocal()
                                         try:
-                                            item = db.query(Assignment).filter(Assignment.id == asg.id).first()
-                                            if item:
-                                                old_s = item.status
-                                                item.status = "Revision Requested" if "Revision Requested" in ASSIGNMENT_STATUSES else "In Progress"
+                                            item = db.query(Assignment).filter(Assignment.id == asg_id).first()
+                                            if not item:
+                                                return
+                                            cur_m = get_asg_v2_meta(db, item.id)
+                                            if cur_m["revisions_used"] >= cur_m["revision_limit"]:
                                                 db.add(
-                                                    AssignmentLog(
+                                                    AssignmentMessage(
                                                         tenant_id=asg_tid,
                                                         assignment_id=item.id,
-                                                        actor_name=full_name,
-                                                        action_note=f"CLIENT REQUESTED A REVISION (Escrow Held): Status {old_s} -> {item.status}",
+                                                        sender_name=full_name,
+                                                        sender_role="Client",
+                                                        channel="Client-Agency",
+                                                        message_text=f"[EXTRA REVISION / SCOPE REQUEST] Client used all {cur_m['revision_limit']} free revisions and requested an additional revision. Please issue a Scope-Change Quote.",
                                                     )
                                                 )
                                                 db.commit()
-                                                ui.notify("Revision requested! Escrow remains held while agency & writer revise.", type="warning")
-                                                render_orders()
+                                                ui.notify(
+                                                    f"All {cur_m['revision_limit']} free revisions are exhausted! Sent a request to the Agency to issue an extra-revision Scope-Change Quote.",
+                                                    type="warning",
+                                                )
                                                 refresh_workspace()
+                                                return
+
+                                            old_s = item.status
+                                            new_rev_cnt = cur_m["revisions_used"] + 1
+                                            update_asg_v2_meta(db, item.id, revisions_used=new_rev_cnt)
+                                            item.status = "Revision Requested" if "Revision Requested" in ASSIGNMENT_STATUSES else "In Progress"
+                                            db.add(
+                                                AssignmentLog(
+                                                    tenant_id=asg_tid,
+                                                    assignment_id=item.id,
+                                                    actor_name=full_name,
+                                                    action_note=f"CLIENT REQUESTED A REVISION ({new_rev_cnt}/{cur_m['revision_limit']} free used, Escrow Held): Status {old_s} -> {item.status}",
+                                                )
+                                            )
+                                            db.commit()
+                                            ui.notify(f"Revision {new_rev_cnt}/{cur_m['revision_limit']} requested! Escrow remains held.", type="warning")
+                                            render_orders()
+                                            refresh_workspace()
                                         finally:
                                             db.close()
 
-                                    ui.button("Request Revision", icon="edit_note", on_click=request_revision).props("outline dense color=amber-9").classes("text-xs")
+                                    rev_btn_lbl = (
+                                        f"Request Extra Revision (Limit {meta['revision_limit']} Reached)"
+                                        if meta["revisions_used"] >= meta["revision_limit"]
+                                        else f"Request Revision ({meta['revisions_used']}/{meta['revision_limit']} used)"
+                                    )
+                                    ui.button(rev_btn_lbl, icon="edit_note", on_click=request_revision).props("outline dense color=amber-9").classes("text-xs")
 
                     with ui.tabs().classes("w-full") as ws_tabs:
                         t_docs = ui.tab(f"Files & Deliverables ({len(visible_docs)})", icon="attach_file")
@@ -1920,16 +2517,30 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         f"{hidden_pending_docs} deliverable file(s) are currently undergoing agency quality review and will unlock once approved."
                                     ).classes("text-xs font-medium")
 
+                            if is_writer:
+                                with ui.card().classes("w-full p-3.5 bg-emerald-50/70 border border-emerald-300 rounded-xl shadow-none"):
+                                    ui.label("Pre-Submission Quality Gate (Required Before Uploading Deliverables)").classes("text-xs font-bold text-emerald-950 mb-1")
+                                    qa_chk1 = ui.checkbox("1. I followed all purple Client Instruction Updates & rubric requirements").classes("text-xs text-slate-800")
+                                    qa_chk2 = ui.checkbox("2. I checked formatting, citations, grammar, and word count").classes("text-xs text-slate-800")
+                                    qa_chk3 = ui.checkbox("3. I verified originality / attached the Turnitin plagiarism report").classes("text-xs text-slate-800")
+                            else:
+                                qa_chk1 = qa_chk2 = qa_chk3 = None
+
                             doc_cat = ui.select(
                                 ["Client Brief", "Revision Instructions"] if is_client else ["Draft Submission", "Final Deliverable", "Turnitin Report", "Client Brief", "Revision Instructions"],
                                 value="Client Brief" if is_client else ("Final Deliverable" if is_writer else "Draft Submission"),
                                 label="Document Category",
                             ).props("outlined dense").classes("w-64")
 
-                            async def handle_upload(e: events.UploadEventArguments) -> None:
-                                raw_bytes = await e.file.read()
+                            def handle_upload(e: events.UploadEventArguments) -> None:
+                                if is_writer and doc_cat.value in ("Draft Submission", "Final Deliverable", "Turnitin Report"):
+                                    if not (qa_chk1 and qa_chk1.value and qa_chk2 and qa_chk2.value and qa_chk3 and qa_chk3.value):
+                                        ui.notify("Complete all 3 Pre-Submission QA Gate checkboxes before uploading deliverables.", type="warning")
+                                        return
+
+                                orig_name, raw_bytes = _read_upload_bytes(e)
                                 file_hash = hashlib.sha256(raw_bytes).hexdigest()
-                                safe_name = f"{asg.id}_{uuid.uuid4().hex[:8]}_{e.file.name}"
+                                safe_name = f"{asg_id}_{uuid.uuid4().hex[:8]}_{Path(orig_name).name}"
                                 save_path = STORAGE_DIR / safe_name
                                 save_path.write_bytes(raw_bytes)
 
@@ -1938,33 +2549,43 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     db.add(
                                         AssignmentDocument(
                                             tenant_id=asg_tid,
-                                            assignment_id=asg.id,
+                                            assignment_id=asg_id,
                                             uploaded_by_name=full_name,
                                             doc_category=doc_cat.value,
-                                            original_filename=e.file.name,
+                                            original_filename=orig_name,
                                             file_hash=file_hash,
                                             file_path=str(save_path),
                                         )
                                     )
                                     status_note = ""
                                     if is_writer and doc_cat.value in ("Draft Submission", "Final Deliverable", "Turnitin Report"):
-                                        item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                        item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                         if item and item.status != "Completed":
                                             old_s = item.status
                                             item.status = "Under Review"
                                             status_note = f" | STATUS CHANGED: {old_s} -> Under Review"
 
+                                        admins = db.query(User).filter(User.tenant_id == asg_tid, func.lower(User.role) == "admin").all()
+                                        for adm in admins:
+                                            log_email_event(
+                                                db,
+                                                asg_tid,
+                                                adm.email,
+                                                f"Writer Uploaded Deliverable — {asg_ref}",
+                                                f"Writer {full_name} passed the QA Gate and uploaded [{doc_cat.value}] '{orig_name}' on '{asg_title}'.",
+                                            )
+
                                     db.add(
                                         AssignmentLog(
                                             tenant_id=asg_tid,
-                                            assignment_id=asg.id,
+                                            assignment_id=asg_id,
                                             actor_name=full_name,
-                                            action_note=f"FILE UPLOADED ({role}): [{doc_cat.value}] {e.file.name}{status_note}",
+                                            action_note=f"FILE UPLOADED ({role}): [{doc_cat.value}] {orig_name}{status_note}",
                                         )
                                     )
                                     db.commit()
                                     ui.notify(
-                                        f"Uploaded {e.file.name} — queued for Tenant Admin approval!" if is_writer else f"Uploaded {e.file.name}",
+                                        f"Uploaded {orig_name} — queued for Tenant Admin approval!" if is_writer else f"Uploaded {orig_name}",
                                         type="positive",
                                     )
                                     render_orders()
@@ -1994,7 +2615,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                             def approve_single_doc(doc_name: str = d.original_filename) -> None:
                                                 db = SessionLocal()
                                                 try:
-                                                    item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                                    item = db.query(Assignment).filter(Assignment.id == asg_id).first()
                                                     if item:
                                                         old_s = item.status
                                                         bal = max(float(item.quoted_cost_kes or 0) - float(item.amount_paid_kes or 0), 0.0)
@@ -2002,9 +2623,10 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                         if has_client_accepted_work(item_logs) and bal <= 0:
                                                             item.status = "Completed"
                                                             if not item.completed_at:
-                                                                item.completed_at = datetime.utcnow()
+                                                                item.completed_at = utcnow_naive()
                                                         else:
                                                             item.status = "Awaiting Client Acceptance"
+                                                            update_asg_v2_meta(db, item.id, released_to_client_at=utcnow_naive())
                                                         db.add(
                                                             AssignmentLog(
                                                                 tenant_id=asg_tid,
@@ -2062,7 +2684,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         db.add(
                                             AssignmentMessage(
                                                 tenant_id=asg_tid,
-                                                assignment_id=asg.id,
+                                                assignment_id=asg_id,
                                                 sender_name=full_name,
                                                 sender_role=role,
                                                 channel=chosen_channel,
@@ -2077,7 +2699,6 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 msg_in.on("keydown.enter", send_msg)
                                 ui.button("Send", icon="send", on_click=send_msg).classes("bg-slate-900 text-white")
 
-                        # Highlighted Interaction Timeline (Tenant <-> Writer <-> Client)
                         with ui.tab_panel(t_logs).classes("p-2 gap-2"):
                             if not logs:
                                 ui.label("No interactions recorded yet.").classes("text-xs text-slate-400")
@@ -2086,17 +2707,22 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 note_txt = lg.action_note or ""
                                 note_low = note_txt.lower()
 
-                                if "client updated instructions" in note_low:
+                                if "client updated instructions" in note_low or "scope-change" in note_low:
                                     card_style = "bg-purple-50 border-l-4 border-purple-600 border-purple-300"
-                                    tag_label = "CLIENT INSTRUCTION UPDATE"
+                                    tag_label = "SCOPE / INSTRUCTION UPDATE"
                                     tag_color = "purple"
                                     note_cls = "text-xs font-semibold text-purple-900 mt-1 whitespace-pre-line"
-                                elif "accepted" in note_low or "completed" in note_low or "paid" in note_low or "settled" in note_low:
+                                elif "froze escrow" in note_low or "dispute ruling" in note_low:
+                                    card_style = "bg-rose-50 border-l-4 border-rose-600 border-rose-300"
+                                    tag_label = "SUPER ADMIN ESCROW ACTION"
+                                    tag_color = "negative"
+                                    note_cls = "text-xs font-semibold text-rose-950 mt-1"
+                                elif "accepted" in note_low or "completed" in note_low or "paid" in note_low or "settled" in note_low or "auto-released" in note_low:
                                     card_style = "bg-emerald-50 border-l-4 border-emerald-600 border-emerald-200"
                                     tag_label = "ACCEPTED / CLOSED"
                                     tag_color = "positive"
                                     note_cls = "text-xs font-medium text-slate-800 mt-1"
-                                elif "revision" in note_low or "reminder" in note_low or "payout stk" in note_low:
+                                elif "revision" in note_low or "reminder" in note_low or "payout" in note_low or "withdrawal" in note_low:
                                     card_style = "bg-amber-50 border-l-4 border-amber-500 border-amber-200"
                                     tag_label = "ACTION REQUIRED"
                                     tag_color = "warning"
@@ -2138,7 +2764,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                             db.add(
                                                 ClientReview(
                                                     tenant_id=asg_tid,
-                                                    assignment_id=asg.id,
+                                                    assignment_id=asg_id,
                                                     client_name=full_name,
                                                     rating=int(rating_sel.value or 5),
                                                     feedback=(fb_in.value or "").strip(),
@@ -2195,7 +2821,6 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 ui.label(f"{ann.title}:").classes("font-bold text-xs")
                 ui.label(ann.message).classes("text-xs")
 
-        # Client-wide Escrow & Platform Protection reminder banner
         if is_client:
             with ui.row().classes("w-full items-center gap-3 bg-indigo-50 border border-indigo-200 text-indigo-950 px-4 py-2.5 rounded-xl"):
                 ui.icon("verified_user", size="20px").classes("text-indigo-700")
@@ -2219,7 +2844,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
         with ui.tab_panels(main_tabs, value=tab_orders).classes("w-full bg-transparent p-0"):
             # ===============================================================
-            # TAB 1: ASSIGNMENTS + HIGHLIGHTED STATUS & LATEST INTERACTION
+            # TAB 1: ASSIGNMENTS + SLA BADGES + ACCEPTED/PAYMENT PENDING
             # ===============================================================
             with ui.tab_panel(tab_orders).classes("p-0 gap-6"):
                 orders_container = ui.column().classes("w-full gap-6")
@@ -2236,9 +2861,10 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         if has_client_accepted_work(item_logs) and bal <= 0:
                             item.status = "Completed"
                             if not item.completed_at:
-                                item.completed_at = datetime.utcnow()
+                                item.completed_at = utcnow_naive()
                         else:
                             item.status = "Awaiting Client Acceptance"
+                            update_asg_v2_meta(db, item.id, released_to_client_at=utcnow_naive())
 
                         db.add(
                             AssignmentLog(
@@ -2268,6 +2894,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     active_tid = nicegui_app.storage.user.get("tenant_id", tenant_id)
                     db = SessionLocal()
                     try:
+                        run_escrow_auto_release_check(db, active_tid)
                         query = db.query(Assignment).filter(Assignment.tenant_id == active_tid)
                         if is_writer:
                             query = query.filter(Assignment.staff_id == user_id)
@@ -2281,12 +2908,19 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         docs_all = db.query(AssignmentDocument).filter(AssignmentDocument.tenant_id == active_tid).all()
                         all_logs = db.query(AssignmentLog).filter(AssignmentLog.tenant_id == active_tid).order_by(AssignmentLog.id.desc()).all()
 
+                        logs_by_asg: dict[int, list[AssignmentLog]] = {}
                         latest_log_by_asg: dict[int, str] = {}
                         latest_is_purple_by_asg: dict[int, bool] = {}
                         for lg in all_logs:
+                            logs_by_asg.setdefault(lg.assignment_id, []).append(lg)
                             if lg.assignment_id not in latest_log_by_asg:
                                 latest_log_by_asg[lg.assignment_id] = f"{lg.actor_name}: {lg.action_note}"
-                                latest_is_purple_by_asg[lg.assignment_id] = "CLIENT UPDATED INSTRUCTIONS" in (lg.action_note or "").upper()
+                                latest_is_purple_by_asg[lg.assignment_id] = (
+                                    "CLIENT UPDATED INSTRUCTIONS" in (lg.action_note or "").upper()
+                                    or "SCOPE-CHANGE" in (lg.action_note or "").upper()
+                                )
+
+                        meta_by_asg = {a.id: get_asg_v2_meta(db, a.id) for a in assignments}
 
                         writer_doc_counts: dict[int, int] = {}
                         for d in docs_all:
@@ -2310,19 +2944,24 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     outstanding = max(total_billed - total_collected, 0.0)
                     active_orders = sum(1 for a in assignments if a.status not in ("Completed", "Cancelled"))
                     review_pending_count = sum(1 for a in assignments if a.status == "Under Review")
-                    writer_earned = sum(
-                        float(a.quoted_cost_kes or 0) * (float(a.staff_commission_pct or 50) / 100.0)
+                    writer_cleared_earned = sum(
+                        compute_writer_payout_kes(a, meta_by_asg[a.id])
                         for a in assignments
                         if a.status == "Completed"
+                    )
+                    writer_pending_earned = sum(
+                        compute_writer_payout_kes(a, meta_by_asg[a.id])
+                        for a in assignments
+                        if a.status not in ("Completed", "Cancelled")
                     )
 
                     with orders_container:
                         with ui.grid(columns=4).classes("w-full gap-4"):
                             kpi_card("My Active Orders" if (is_client or is_writer) else "Active Orders", str(active_orders), "Open until accepted & paid", "assignment", "text-blue-600")
                             if is_writer:
-                                kpi_card("Closed & Completed", str(sum(1 for a in assignments if a.status == "Completed")), "Accepted by client & paid", "check_circle", "text-emerald-600")
-                                kpi_card("Total Commission (KES)", f"{writer_earned:,.0f}", "Earned on closed orders", "payments", "text-amber-600")
-                                kpi_card("Unpaid Payouts", str(sum(1 for a in assignments if a.status == "Completed" and (a.staff_payout_status or "Unpaid") != "Paid")), "Prompt tenant via STK", "account_balance_wallet", "text-purple-600")
+                                kpi_card("Pending Escrow Earnings", f"KES {writer_pending_earned:,.0f}", "Clears on Client Accept Work", "hourglass_top", "text-amber-600")
+                                kpi_card("Cleared Earnings (KES)", f"{writer_cleared_earned:,.0f}", "Completed & accepted orders", "payments", "text-emerald-600")
+                                kpi_card("Available for Payout", str(sum(1 for a in assignments if a.status == "Completed" and (a.staff_payout_status or "Unpaid") != "Paid")), "Request withdrawal in Payouts tab", "account_balance_wallet", "text-purple-600")
                             elif is_tenant_admin or is_superadmin:
                                 kpi_card("Awaiting Admin Approval", str(review_pending_count), "Writer uploads under review", "rate_review", "text-amber-600")
                                 kpi_card("Escrow Held / Paid (KES)", f"{total_collected:,.0f}", f"KES {escrow_held_total:,.0f} active in escrow", "verified_user", "text-emerald-600")
@@ -2339,28 +2978,32 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.label("Open 'Workspace' to review deliverables, update instructions (in purple), accept work & release escrow, or pay via M-Pesa.").classes("text-xs text-slate-500")
                                 search_box = ui.input(placeholder="Search ref #, title, or status...").props("outlined dense clearable").classes("w-64")
 
-                            rows = [
-                                {
-                                    "id": a.id,
-                                    "ref": a.ref_number or f"AF-{a.id}",
-                                    "title": a.title,
-                                    "client": user_map.get(a.client_id, "Walk-in Client"),
-                                    "client_phone": phone_map.get(a.client_id, ""),
-                                    "writer": user_map.get(a.staff_id, "Unassigned"),
-                                    "status": a.status,
-                                    "status_color": get_status_badge_color(a.status),
-                                    "latest_activity": latest_log_by_asg.get(a.id, "Order created"),
-                                    "is_purple_update": latest_is_purple_by_asg.get(a.id, False),
-                                    "uploads": writer_doc_counts.get(a.id, 0),
-                                    "deadline": a.deadline.strftime("%Y-%m-%d %H:%M") if a.deadline else "—",
-                                    "quoted": f"{float(a.quoted_cost_kes or 0):,.0f}",
-                                    "paid": f"{float(a.amount_paid_kes or 0):,.0f}",
-                                    "balance": max(float(a.quoted_cost_kes or 0) - float(a.amount_paid_kes or 0), 0.0),
-                                    "show_pay": (not is_writer) and (not is_superadmin),
-                                    "can_quick_approve": (is_tenant_admin or is_superadmin) and a.status == "Under Review",
-                                }
-                                for a in assignments
-                            ]
+                            rows = []
+                            for a in assignments:
+                                disp_st = get_display_status(a, logs_by_asg.get(a.id, []), for_client=is_client)
+                                sla_txt, sla_col = get_deadline_sla_info(a.deadline, a.status)
+                                rows.append(
+                                    {
+                                        "id": a.id,
+                                        "ref": a.ref_number or f"AF-{a.id}",
+                                        "title": a.title,
+                                        "client": user_map.get(a.client_id, "Walk-in Client"),
+                                        "client_phone": phone_map.get(a.client_id, ""),
+                                        "writer": user_map.get(a.staff_id, "Unassigned"),
+                                        "status": disp_st,
+                                        "status_color": get_status_badge_color(disp_st),
+                                        "deadline": sla_txt,
+                                        "sla_color": sla_col,
+                                        "latest_activity": latest_log_by_asg.get(a.id, "Order created"),
+                                        "is_purple_update": latest_is_purple_by_asg.get(a.id, False),
+                                        "uploads": writer_doc_counts.get(a.id, 0),
+                                        "quoted": f"{float(a.quoted_cost_kes or 0):,.0f}",
+                                        "paid": f"{float(a.amount_paid_kes or 0):,.0f}",
+                                        "balance": max(float(a.quoted_cost_kes or 0) - float(a.amount_paid_kes or 0), 0.0),
+                                        "show_pay": (not is_writer) and (not is_superadmin),
+                                        "can_quick_approve": (is_tenant_admin or is_superadmin) and a.status == "Under Review",
+                                    }
+                                )
 
                             columns = [
                                 {"name": "ref", "label": "Ref #", "field": "ref", "align": "left", "sortable": True},
@@ -2368,14 +3011,15 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 {"name": "client", "label": "Client", "field": "client", "align": "left", "sortable": True},
                                 {"name": "writer", "label": "Writer", "field": "writer", "align": "left", "sortable": True},
                                 {"name": "status", "label": "Status", "field": "status", "align": "left", "sortable": True},
+                                {"name": "deadline", "label": "Deadline / SLA", "field": "deadline", "align": "left", "sortable": True},
                                 {"name": "latest_activity", "label": "Latest Update", "field": "latest_activity", "align": "left"},
                                 {"name": "quoted", "label": "Quoted (KES)", "field": "quoted", "align": "right", "sortable": True},
                                 {"name": "paid", "label": "Escrow / Paid", "field": "paid", "align": "right", "sortable": True},
                                 {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                             ]
 
-                            table = ui.table(columns=columns, rows=rows, row_key="id", pagination=10).classes("w-full flat")
-                            search_box.bind_value(table, "filter")
+                            table = ui.table(columns=columns, rows=rows, row_key="id", pagination={"rowsPerPage": 10}).classes("w-full flat")
+                            _bind_table_search(search_box, table)
 
                             table.add_slot(
                                 "body-cell-status",
@@ -2389,9 +3033,20 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                             )
 
                             table.add_slot(
+                                "body-cell-deadline",
+                                r"""
+                                <q-td :props="props">
+                                    <q-badge :color="props.row.sla_color" class="text-weight-bold q-px-sm q-py-xs">
+                                        {{ props.row.deadline }}
+                                    </q-badge>
+                                </q-td>
+                                """,
+                            )
+
+                            table.add_slot(
                                 "body-cell-latest_activity",
                                 r"""
-                                <q-td :props="props" style="max-width: 240px; white-space: normal;">
+                                <q-td :props="props" style="max-width: 230px; white-space: normal;">
                                     <div v-if="props.row.is_purple_update" class="text-caption text-weight-bold text-purple-900 bg-purple-50 border border-purple-300 rounded px-2 py-1">
                                         {{ props.row.latest_activity }}
                                     </div>
@@ -2418,9 +3073,9 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 </q-td>
                                 """,
                             )
-                            table.on("open_ws", lambda e: open_assignment_workspace(int(e.args["id"])))
-                            table.on("quick_approve", lambda e: quick_approve_assignment(int(e.args["id"])))
-                            table.on("open_stk", lambda e: open_stk_modal(e.args))
+                            table.on("open_ws", lambda e: open_assignment_workspace(int(_row_from_event(e)["id"])))
+                            table.on("quick_approve", lambda e: quick_approve_assignment(int(_row_from_event(e)["id"])))
+                            table.on("open_stk", lambda e: open_stk_modal(_row_from_event(e)))
 
                 render_orders()
 
@@ -2477,12 +3132,12 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     {"name": "checkout_id", "label": "CheckoutRequestID", "field": "checkout_id", "align": "left"},
                                     {"name": "recorded_at", "label": "Timestamp", "field": "recorded_at", "align": "left"},
                                 ]
-                                ui.table(columns=cols, rows=rows, row_key="id", pagination=12).classes("w-full flat")
+                                ui.table(columns=cols, rows=rows, row_key="id", pagination={"rowsPerPage": 12}).classes("w-full flat")
 
                     render_payments()
 
             # ===============================================================
-            # TAB 3: WRITER EARNINGS & PAYOUTS (WITH WRITER STK PROMPT TO TENANT)
+            # TAB 3: WRITER EARNINGS, PENDING/CLEARED BALANCES & WITHDRAWALS
             # ===============================================================
             if is_tenant_admin or is_writer or is_superadmin:
                 with ui.tab_panel(tab_payouts).classes("p-0"):
@@ -2497,6 +3152,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                             if is_writer:
                                 q = q.filter(Assignment.staff_id == user_id)
                             items = q.order_by(Assignment.id.desc()).all()
+                            meta_map = {a.id: get_asg_v2_meta(db, a.id) for a in items}
                             tenant_users = db.query(User).filter(User.tenant_id == active_tid).all()
                             u_map = {u.id: u.full_name for u in tenant_users}
                             phone_map = get_user_phone_map(db, active_tid)
@@ -2509,22 +3165,49 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         finally:
                             db.close()
 
+                        pending_kes = sum(
+                            compute_writer_payout_kes(a, meta_map[a.id])
+                            for a in items
+                            if a.status not in ("Completed", "Cancelled")
+                        )
+                        cleared_avail_kes = sum(
+                            compute_writer_payout_kes(a, meta_map[a.id])
+                            for a in items
+                            if a.status == "Completed" and (a.staff_payout_status or "Unpaid") != "Paid"
+                        )
+                        paid_out_kes = sum(
+                            compute_writer_payout_kes(a, meta_map[a.id])
+                            for a in items
+                            if (a.staff_payout_status or "") == "Paid"
+                        )
+
                         with payouts_container:
+                            with ui.grid(columns=3).classes("w-full gap-4"):
+                                kpi_card("Pending (In Escrow)", f"KES {pending_kes:,.0f}", "Unlocks once Client clicks Accept Work", "hourglass_top", "text-amber-600")
+                                kpi_card("Available for Withdrawal", f"KES {cleared_avail_kes:,.0f}", "Cleared completed orders", "account_balance_wallet", "text-emerald-600")
+                                kpi_card("Total Disbursed", f"KES {paid_out_kes:,.0f}", "Settled via M-Pesa / Bank", "paid", "text-blue-600")
+
                             with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
                                 with ui.row().classes("w-full items-center justify-between mb-3"):
                                     with ui.column().classes("gap-0"):
-                                        ui.label("Writer Commission & Tenant M-Pesa Payout Ledger").classes("text-lg font-bold text-slate-900")
+                                        ui.label("Writer Commission, Withdrawal Queue & Tenant Payout Ledger").classes("text-lg font-bold text-slate-900")
                                         ui.label(
-                                            "Writers can prompt the Tenant Agency via M-Pesa STK once an order is Completed & accepted by the client."
+                                            "Request M-Pesa or Bank withdrawal (or prompt Tenant via STK) once an order is Completed & accepted by the client."
                                             if is_writer
-                                            else "Settle writer payouts or respond to writer M-Pesa STK payout prompts."
+                                            else "Review writer withdrawal requests and mark payouts as paid with a transaction reference code."
                                         ).classes("text-xs text-slate-500")
 
                                 rows = []
                                 for a in items:
-                                    comm_pct = float(a.staff_commission_pct or 50.0)
-                                    payout_kes = float(a.quoted_cost_kes or 0) * (comm_pct / 100.0)
+                                    m = meta_map[a.id]
+                                    payout_kes = compute_writer_payout_kes(a, m)
+                                    rate_lbl = (
+                                        f"Fixed KES {float(m['writer_fixed_kes']):,.0f}"
+                                        if (m.get("writer_fixed_kes") is not None and float(m["writer_fixed_kes"]) > 0)
+                                        else f"{float(a.staff_commission_pct or 50.0):.0f}%"
+                                    )
                                     is_eligible_unpaid = a.status == "Completed" and (a.staff_payout_status or "Unpaid") != "Paid" and payout_kes > 0
+                                    w_method = m.get("withdrawal_method") or "—"
                                     rows.append(
                                         {
                                             "id": a.id,
@@ -2532,12 +3215,14 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                             "title": a.title,
                                             "writer": u_map.get(a.staff_id, "Writer"),
                                             "order_status": a.status,
-                                            "comm_pct": f"{comm_pct:.0f}%",
+                                            "comm_pct": rate_lbl,
                                             "payout_num": payout_kes,
                                             "payout_kes": f"{payout_kes:,.0f}",
-                                            "payout_status": a.staff_payout_status or "Unpaid",
+                                            "payout_status": a.staff_payout_status or ("Pending Escrow" if a.status != "Completed" else "Available"),
+                                            "withdrawal_info": w_method,
                                             "mpesa_ref": a.staff_payout_mpesa or "—",
                                             "can_admin_pay": (is_tenant_admin or is_superadmin) and is_eligible_unpaid,
+                                            "can_writer_withdraw": is_writer and is_eligible_unpaid and (a.staff_payout_status or "") != "Withdrawal Requested",
                                             "can_writer_stk": is_writer and is_eligible_unpaid,
                                         }
                                     )
@@ -2545,19 +3230,68 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     {"name": "ref", "label": "Ref #", "field": "ref", "align": "left"},
                                     {"name": "writer", "label": "Writer", "field": "writer", "align": "left"},
                                     {"name": "order_status", "label": "Order Status", "field": "order_status", "align": "left"},
-                                    {"name": "comm_pct", "label": "Rate", "field": "comm_pct", "align": "right"},
-                                    {"name": "payout_kes", "label": "Commission (KES)", "field": "payout_kes", "align": "right"},
+                                    {"name": "comm_pct", "label": "Rate / Split", "field": "comm_pct", "align": "right"},
+                                    {"name": "payout_kes", "label": "Payout (KES)", "field": "payout_kes", "align": "right"},
                                     {"name": "payout_status", "label": "Payout Status", "field": "payout_status", "align": "left"},
-                                    {"name": "mpesa_ref", "label": "M-Pesa Ref", "field": "mpesa_ref", "align": "left"},
+                                    {"name": "withdrawal_info", "label": "Withdrawal Details", "field": "withdrawal_info", "align": "left"},
+                                    {"name": "mpesa_ref", "label": "Txn Ref", "field": "mpesa_ref", "align": "left"},
                                     {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                                 ]
-                                p_table = ui.table(columns=cols, rows=rows, row_key="id", pagination=10).classes("w-full flat")
+                                p_table = ui.table(columns=cols, rows=rows, row_key="id", pagination={"rowsPerPage": 10}).classes("w-full flat")
+
+                                def open_writer_withdrawal_modal(r: dict) -> None:
+                                    with ui.dialog() as wd_dlg, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
+                                        ui.label(f"Request Withdrawal — {r['ref']}").classes("text-lg font-bold text-slate-900 mb-1")
+                                        ui.label(f"Available Cleared Balance: KES {r['payout_kes']}").classes("text-xs text-emerald-700 font-semibold mb-3")
+                                        method_sel = ui.select(["M-Pesa", "Bank Transfer"], value="M-Pesa", label="Payout Channel").props("outlined dense").classes("w-full mb-3")
+                                        dest_in = ui.input(
+                                            "M-Pesa Phone or Bank Account Details",
+                                            value=user_phone,
+                                            placeholder="e.g., 254712345678 or Equity Bank 0123456789",
+                                        ).props("outlined dense").classes("w-full mb-4")
+
+                                        def submit_withdrawal_req() -> None:
+                                            if not (dest_in.value or "").strip():
+                                                ui.notify("Enter your M-Pesa number or bank account details.", type="warning")
+                                                return
+                                            db = SessionLocal()
+                                            try:
+                                                item = db.query(Assignment).filter(Assignment.id == r["id"]).first()
+                                                if not item:
+                                                    return
+                                                info_str = f"{method_sel.value}: {dest_in.value.strip()}"
+                                                item.staff_payout_status = "Withdrawal Requested"
+                                                update_asg_v2_meta(
+                                                    db,
+                                                    item.id,
+                                                    withdrawal_requested_at=utcnow_naive(),
+                                                    withdrawal_method=info_str,
+                                                )
+                                                db.add(
+                                                    AssignmentLog(
+                                                        tenant_id=active_tid,
+                                                        assignment_id=item.id,
+                                                        actor_name=full_name,
+                                                        action_note=f"WRITER WITHDRAWAL REQUESTED: KES {r['payout_kes']} via {info_str}",
+                                                    )
+                                                )
+                                                db.commit()
+                                                ui.notify("Withdrawal request added to Tenant Admin payout queue!", type="positive")
+                                                wd_dlg.close()
+                                                render_payouts()
+                                            finally:
+                                                db.close()
+
+                                        with ui.row().classes("w-full justify-end gap-2"):
+                                            ui.button("Cancel", on_click=wd_dlg.close).props("flat")
+                                            ui.button("Submit Withdrawal Request", icon="send", on_click=submit_withdrawal_req).classes("bg-emerald-600 text-white")
+                                    wd_dlg.open()
 
                                 def open_writer_stk_prompt_modal(r: dict) -> None:
                                     with ui.dialog() as d, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
                                         ui.label(f"Prompt Agency for Payout — {r['ref']}").classes("text-lg font-bold text-slate-900 mb-1")
                                         ui.label(
-                                            f"Sends an M-Pesa STK push of KES {r['payout_kes']} directly to {business_name}'s Admin phone number (never to the client)."
+                                            f"Sends an M-Pesa STK push of KES {r['payout_kes']} directly to {business_name}'s Admin phone number."
                                         ).classes("text-xs text-slate-600 mb-4")
 
                                         tenant_phone_in = ui.input(
@@ -2569,7 +3303,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         def send_writer_stk() -> None:
                                             t_phone = (tenant_phone_in.value or "").strip()
                                             if not t_phone:
-                                                ui.notify("Tenant Agency Admin phone number is required to send the payout STK prompt.", type="warning")
+                                                ui.notify("Tenant Agency Admin phone number is required.", type="warning")
                                                 return
                                             db = SessionLocal()
                                             try:
@@ -2617,13 +3351,13 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                                 def open_payout_modal(r: dict) -> None:
                                     with ui.dialog() as d, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
-                                        ui.label(f"Record Writer Payout — {r['ref']}").classes("text-lg font-bold mb-1")
-                                        ui.label(f"{r['writer']} • KES {r['payout_kes']}").classes("text-sm text-slate-500 mb-3")
-                                        code_in = ui.input("M-Pesa Transaction Code (e.g. QKH8...)").props("outlined dense").classes("w-full mb-4")
+                                        ui.label(f"Mark Writer Payout Paid — {r['ref']}").classes("text-lg font-bold mb-1")
+                                        ui.label(f"{r['writer']} • KES {r['payout_kes']} • {r['withdrawal_info']}").classes("text-xs text-slate-600 mb-3")
+                                        code_in = ui.input("M-Pesa / Bank Transaction Reference Code (e.g. QKH8...)").props("outlined dense").classes("w-full mb-4")
 
                                         def confirm_payout() -> None:
                                             if not (code_in.value or "").strip():
-                                                ui.notify("Enter the M-Pesa confirmation code.", type="warning")
+                                                ui.notify("Enter the transaction confirmation code.", type="warning")
                                                 return
                                             db = SessionLocal()
                                             try:
@@ -2631,7 +3365,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                 if item:
                                                     item.staff_payout_status = "Paid"
                                                     item.staff_payout_mpesa = code_in.value.strip().upper()
-                                                    item.staff_paid_at = datetime.utcnow()
+                                                    item.staff_paid_at = utcnow_naive()
                                                     db.add(
                                                         AssignmentLog(
                                                             tenant_id=active_tid,
@@ -2641,7 +3375,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                         )
                                                     )
                                                     db.commit()
-                                                    ui.notify("Writer payout recorded!", type="positive")
+                                                    ui.notify("Writer payout marked Paid!", type="positive")
                                                     d.close()
                                                     render_payouts()
                                             finally:
@@ -2649,22 +3383,25 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                                         with ui.row().classes("w-full justify-end gap-2"):
                                             ui.button("Cancel", on_click=d.close).props("flat")
-                                            ui.button("Confirm Paid", on_click=confirm_payout).classes("bg-emerald-600 text-white")
+                                            ui.button("Mark Paid", on_click=confirm_payout).classes("bg-emerald-600 text-white")
                                     d.open()
 
                                 p_table.add_slot(
                                     "body-cell-actions",
                                     r"""
-                                    <q-td :props="props" class="q-gutter-xs">
+                                    <q-td :props="props" class="q-gutter-xs no-wrap">
+                                        <q-btn v-if="props.row.can_writer_withdraw" size="sm" unelevated color="emerald-7" text-color="white"
+                                               icon="account_balance" label="Withdraw" @click.stop="$parent.$emit('writer_wd', props.row)" />
                                         <q-btn v-if="props.row.can_writer_stk" size="sm" unelevated color="primary" text-color="white"
-                                               icon="smartphone" label="Request Pay (STK)" @click.stop="$parent.$emit('writer_stk', props.row)" />
+                                               icon="smartphone" label="STK Prompt" @click.stop="$parent.$emit('writer_stk', props.row)" />
                                         <q-btn v-if="props.row.can_admin_pay" size="sm" unelevated color="positive" text-color="white"
-                                               icon="paid" label="Record Payout" @click.stop="$parent.$emit('pay_writer', props.row)" />
+                                               icon="paid" label="Mark Paid" @click.stop="$parent.$emit('pay_writer', props.row)" />
                                     </q-td>
                                     """,
                                 )
-                                p_table.on("writer_stk", lambda e: open_writer_stk_prompt_modal(e.args))
-                                p_table.on("pay_writer", lambda e: open_payout_modal(e.args))
+                                p_table.on("writer_wd", lambda e: open_writer_withdrawal_modal(_row_from_event(e)))
+                                p_table.on("writer_stk", lambda e: open_writer_stk_prompt_modal(_row_from_event(e)))
+                                p_table.on("pay_writer", lambda e: open_payout_modal(_row_from_event(e)))
 
                     render_payouts()
 
@@ -2748,7 +3485,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     {"name": "commission", "label": "Commission", "field": "commission", "align": "right"},
                                     {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                                 ]
-                                dir_table = ui.table(columns=cols, rows=rows, row_key="id", pagination=10).classes("w-full flat")
+                                dir_table = ui.table(columns=cols, rows=rows, row_key="id", pagination={"rowsPerPage": 10}).classes("w-full flat")
 
                                 def confirm_delete_member(target_id: int) -> None:
                                     db = SessionLocal()
@@ -2797,7 +3534,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     </q-td>
                                     """,
                                 )
-                                dir_table.on("del_member", lambda e: confirm_delete_member(e.args["id"]))
+                                dir_table.on("del_member", lambda e: confirm_delete_member(_row_from_event(e)["id"]))
 
                     render_team()
 
@@ -2928,7 +3665,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     {"name": "days", "label": "Turnaround", "field": "days", "align": "right"},
                                     {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                                 ]
-                                svc_table = ui.table(columns=cols, rows=rows, row_key="id", pagination=10).classes("w-full flat")
+                                svc_table = ui.table(columns=cols, rows=rows, row_key="id", pagination={"rowsPerPage": 10}).classes("w-full flat")
                                 svc_table.add_slot(
                                     "body-cell-actions",
                                     r"""
@@ -2940,13 +3677,13 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     </q-td>
                                     """,
                                 )
-                                svc_table.on("edit_svc", lambda e: open_edit_service_modal(e.args))
-                                svc_table.on("del_svc", lambda e: confirm_delete_service(e.args))
+                                svc_table.on("edit_svc", lambda e: open_edit_service_modal(_row_from_event(e)))
+                                svc_table.on("del_svc", lambda e: confirm_delete_service(_row_from_event(e)))
 
                     render_services()
 
                 # ===============================================================
-                # TAB 6: SUBSCRIPTION UPGRADE (WITH STK PUSH), M-PESA & SUPPORT
+                # TAB 6: SUBSCRIPTION UPGRADE, M-PESA & SUPPORT
                 # ===============================================================
                 with ui.tab_panel(tab_settings).classes("p-0"):
                     settings_box = ui.column().classes("w-full gap-6")
@@ -3037,10 +3774,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         )
                                         t_rec.tier = plan_obj.name
                                         t_rec.status = "Active"
+                                        now_dt = utcnow_naive()
                                         base_dt = (
                                             t_rec.subscription_ends_at
-                                            if (t_rec.subscription_ends_at and t_rec.subscription_ends_at > datetime.utcnow())
-                                            else datetime.utcnow()
+                                            if (t_rec.subscription_ends_at and t_rec.subscription_ends_at > now_dt)
+                                            else now_dt
                                         )
                                         t_rec.subscription_ends_at = base_dt + timedelta(days=days_added)
                                         db.commit()
@@ -3111,7 +3849,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         {"name": "mpesa", "label": "M-Pesa Ref", "field": "mpesa", "align": "left"},
                                         {"name": "status", "label": "Status", "field": "status", "align": "left"},
                                     ]
-                                    ui.table(columns=sub_cols, rows=sub_rows, row_key="id", pagination=5).classes("w-full flat")
+                                    ui.table(columns=sub_cols, rows=sub_rows, row_key="id", pagination={"rowsPerPage": 5}).classes("w-full flat")
 
                             with ui.grid(columns=2).classes("w-full gap-6"):
                                 with ui.card().classes("p-6 rounded-xl bg-white border border-slate-200 shadow-sm"):
@@ -3182,7 +3920,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     render_settings()
 
             # ===============================================================
-            # TAB: CLIENT SUPER ADMIN HELPLINE (FILE COMPLAINTS & DISPUTES)
+            # TAB: CLIENT SUPER ADMIN HELPLINE
             # ===============================================================
             if is_client:
                 with ui.tab_panel(tab_helpline).classes("p-0"):
@@ -3200,23 +3938,24 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 .all()
                             )
                             order_opts = {
-                                a.ref_number: f"{a.ref_number} — {a.title} ({a.status})"
+                                a.id: f"{a.ref_number} — {a.title} ({a.status})"
                                 for a in client_orders
                             }
+                            order_ref_by_id = {a.id: a.ref_number for a in client_orders}
                             all_tenant_tickets = (
                                 db.query(SupportTicket)
                                 .filter(SupportTicket.tenant_id == active_tid)
                                 .order_by(SupportTicket.id.desc())
                                 .all()
                             )
-                            # Filter tickets filed by this client
-                            client_marker = f"({user_email.lower()})" if user_email else f"[{full_name.lower()}]"
+                            email_marker = (user_email or "").strip().lower()
+                            name_marker = f"client: {(full_name or '').strip().lower()}"
                             my_complaints = [
                                 tk for tk in all_tenant_tickets
                                 if "[CLIENT HELPLINE" in (tk.subject or "").upper()
                                 and (
-                                    (user_email and user_email.lower() in (tk.description or "").lower())
-                                    or f"client: {full_name.lower()}" in (tk.description or "").lower()
+                                    (bool(email_marker) and email_marker in (tk.description or "").lower())
+                                    or name_marker in (tk.description or "").lower()
                                 )
                             ]
                         finally:
@@ -3235,7 +3974,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     with ui.row().classes("w-full items-center gap-2 bg-amber-50 border border-amber-200 text-amber-950 p-3 rounded-lg mb-4"):
                                         ui.icon("info", size="18px").classes("text-amber-700")
                                         ui.label(
-                                            "Reminder: Only orders paid through AcadFlow M-Pesa Escrow are eligible for financial refunds or dispute intervention."
+                                            "Reminder: Only orders paid through AcadFlow M-Pesa Escrow are eligible for financial refunds, Escrow freezes, or split-settlement rulings."
                                         ).classes("text-xs font-medium")
 
                                     cat_sel = ui.select(
@@ -3252,7 +3991,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                                     ref_sel = ui.select(
                                         order_opts,
-                                        label="Related Assignment Reference (Optional)",
+                                        label="Related Assignment Reference (Links Escrow for Super Admin Review)",
                                     ).props("outlined dense clearable").classes("w-full mb-3")
 
                                     comp_subj = ui.input("Complaint Summary / Subject", placeholder="e.g., Delayed delivery on dissertation chapter").props("outlined dense").classes("w-full mb-3")
@@ -3267,22 +4006,32 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                             return
                                         db = SessionLocal()
                                         try:
-                                            ref_part = f" | Order: {ref_sel.value}" if ref_sel.value else ""
+                                            linked_asg_id = ref_sel.value
+                                            linked_ref = order_ref_by_id.get(linked_asg_id, "")
+                                            ref_part = f" | Order: {linked_ref}" if linked_ref else ""
                                             full_subj = f"[CLIENT HELPLINE] {cat_sel.value}{ref_part} — {comp_subj.value.strip()}"
                                             full_desc = (
                                                 f"Client: {full_name} ({user_email or 'No email'} | Phone: {user_phone or 'N/A'})\n"
                                                 f"Agency: {business_name} (Tenant #{active_tid}){ref_part}\n\n"
                                                 f"{comp_desc.value.strip()}"
                                             )
-                                            db.add(
-                                                SupportTicket(
-                                                    tenant_id=active_tid,
-                                                    business_name=f"{business_name} (Client: {full_name})",
-                                                    subject=full_subj,
-                                                    description=full_desc,
-                                                    status="Open",
-                                                )
+                                            new_tk = SupportTicket(
+                                                tenant_id=active_tid,
+                                                business_name=f"{business_name} (Client: {full_name})",
+                                                subject=full_subj,
+                                                description=full_desc,
+                                                status="Open",
                                             )
+                                            db.add(new_tk)
+                                            db.flush()
+                                            if linked_asg_id:
+                                                try:
+                                                    db.execute(
+                                                        text("UPDATE support_tickets SET assignment_id = :aid WHERE id = :tid"),
+                                                        {"aid": int(linked_asg_id), "tid": int(new_tk.id)},
+                                                    )
+                                                except Exception:
+                                                    pass
                                             db.commit()
                                             ui.notify("Complaint escalated directly to the Super Admin Helpline!", type="positive")
                                             render_client_helpline()
@@ -3325,7 +4074,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     render_terms_and_privacy_content()
 
     # -----------------------------------------------------------------------
-    # CLIENT AGENCY SWITCHER DIALOG (Choose Agency by Verified Client Reviews)
+    # CLIENT AGENCY SWITCHER DIALOG
     # -----------------------------------------------------------------------
     def open_switch_agency_dialog() -> None:
         db = SessionLocal()
@@ -3355,7 +4104,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         nicegui_app.storage.user["tier"] = t.tier
                         ui.notify(f"Switched to {t.business_name}", type="positive")
                         dlg.close()
-                        ui.navigate.to("/")
+                        ui.navigate.to("/dashboard")
                 finally:
                     db.close()
 
@@ -3401,7 +4150,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
             return
 
         staged_files: list[dict] = []
-        default_deadline = (datetime.utcnow() + timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
+        default_deadline = (utcnow_naive() + timedelta(days=3)).strftime("%Y-%m-%d %H:%M")
 
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-lg p-6 rounded-2xl max-h-[90vh] overflow-y-auto"):
             ui.label("Submit New Assignment" if is_client else "Upload Client Assignment").classes("text-lg font-bold text-slate-900 mb-3")
@@ -3414,10 +4163,13 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 ).classes("w-full mb-2").props("outlined dense")
                 client_sel = None
                 writer_sel = None
+                fixed_writer_in = None
             else:
                 tenant_sel = None
                 client_sel = ui.select(client_options, label="Select Client (Required)").classes("w-full mb-2").props("outlined dense")
-                writer_sel = ui.select(writer_options, label="Assign Writer (Optional)").classes("w-full mb-2").props("outlined dense clearable")
+                with ui.row().classes("w-full gap-2 mb-2"):
+                    writer_sel = ui.select(writer_options, label="Assign Writer (Optional)").classes("flex-1").props("outlined dense clearable")
+                    fixed_writer_in = ui.number("Fixed Writer KES (Opt)", min=0).classes("w-44").props("outlined dense clearable")
 
             title_in = ui.input("Assignment Title / Topic").classes("w-full mb-2").props("outlined dense")
             desc_in = ui.textarea("Instructions, Formatting Style & Word Count").classes("w-full mb-2").props("outlined dense rows=3")
@@ -3460,14 +4212,14 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 if e.value and e.value in service_prices:
                     quoted_in.value = service_prices[e.value]
                     days = service_days.get(e.value, 3)
-                    deadline_in.value = (datetime.utcnow() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
+                    deadline_in.value = (utcnow_naive() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M")
 
             service_sel.on_value_change(on_service_change)
 
-            async def stage_brief_file(e: events.UploadEventArguments) -> None:
-                raw_bytes = await e.file.read()
-                staged_files.append({"name": e.file.name, "bytes": raw_bytes})
-                ui.notify(f"Attached brief: {e.file.name}", type="info")
+            def stage_brief_file(e: events.UploadEventArguments) -> None:
+                orig_name, raw_bytes = _read_upload_bytes(e)
+                staged_files.append({"name": orig_name, "bytes": raw_bytes})
+                ui.notify(f"Attached brief: {orig_name}", type="info")
 
             ui.upload(
                 label="Attach Brief / Rubric Files (PDF, DOCX, ZIP)",
@@ -3493,7 +4245,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     try:
                         parsed_deadline = datetime.strptime((deadline_in.value or "").strip(), "%Y-%m-%d")
                     except ValueError:
-                        parsed_deadline = datetime.utcnow() + timedelta(days=3)
+                        parsed_deadline = utcnow_naive() + timedelta(days=3)
 
                 resolved_writer_id = None if is_client else (writer_sel.value if writer_sel else None)
                 comm_pct = writer_rates.get(resolved_writer_id, 50.0) if resolved_writer_id else 50.0
@@ -3531,9 +4283,12 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     db.add(new_item)
                     db.flush()
 
+                    if fixed_writer_in and fixed_writer_in.value:
+                        update_asg_v2_meta(db, new_item.id, writer_fixed_kes=float(fixed_writer_in.value))
+
                     for f in staged_files:
                         file_hash = hashlib.sha256(f["bytes"]).hexdigest()
-                        safe_name = f"{new_item.id}_{uuid.uuid4().hex[:8]}_{f['name']}"
+                        safe_name = f"{new_item.id}_{uuid.uuid4().hex[:8]}_{Path(f['name']).name}"
                         save_path = STORAGE_DIR / safe_name
                         save_path.write_bytes(f["bytes"])
                         db.add(
@@ -3565,7 +4320,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     ui.notify(f"Assignment {ref_code} submitted!", type="positive")
                     dialog.close()
                     if is_client and target_tid != active_tid:
-                        ui.navigate.to("/")
+                        ui.navigate.to("/dashboard")
                     else:
                         render_orders()
                 except Exception as exc:
@@ -3580,13 +4335,17 @@ def dashboard_page(tenant_id: int | None = None) -> None:
         dialog.open()
 
     # -----------------------------------------------------------------------
-    # MODAL 3: LIVE DARAJA M-PESA STK PUSH (CLIENT ESCROW PAYMENT)
+    # MODAL 3: LIVE DARAJA M-PESA STK PUSH (CLIENT ESCROW & SCOPE TOP-UPS)
     # -----------------------------------------------------------------------
     def open_stk_modal(row: dict) -> None:
         active_tid = nicegui_app.storage.user.get("tenant_id", tenant_id)
         default_phone = (row.get("client_phone") or nicegui_app.storage.user.get("phone_number") or "").strip()
+        is_topup = bool(row.get("is_scope_topup"))
+
         with ui.dialog() as dialog, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
-            ui.label(f"M-Pesa Escrow STK Push — {row['ref']}").classes("text-lg font-bold text-slate-900")
+            ui.label(
+                f"Scope-Change Escrow Top-Up — {row['ref']}" if is_topup else f"M-Pesa Escrow STK Push — {row['ref']}"
+            ).classes("text-lg font-bold text-slate-900")
             ui.label(row["title"]).classes("text-sm text-slate-500 mb-2")
             ui.label(
                 "Funds paid here are held in AcadFlow Escrow until you click Accept Work. Transactions outside AcadFlow are not eligible for dispute resolution or refunds."
@@ -3630,7 +4389,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                             tenant_id=tenant.id,
                             assignment_id=assignment.id,
                             actor_name=full_name,
-                            action_note=f"M-PESA ESCROW STK PUSH INITIATED: KES {amount:,.0f} to {normalize_kenyan_phone(phone)}",
+                            action_note=f"M-PESA {'SCOPE TOP-UP ' if is_topup else ''}ESCROW STK PUSH INITIATED: KES {amount:,.0f} to {normalize_kenyan_phone(phone)}",
                         )
                     )
                     db.commit()
@@ -3653,8 +4412,18 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
 init_db_schema()
 ensure_user_phone_column()
+ensure_v2_columns()
 ui.run_with(
     fastapi_app,
     title="AcadFlow | Academic Agency OS",
     storage_secret=os.getenv("DARAJA_WEBHOOK_TOKEN", "change-this-session-secret"),
 )
+
+if __name__ in {"__main__", "__mp_main__"}:
+    import uvicorn
+
+    uvicorn.run(
+        fastapi_app,
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8080")),
+    )
