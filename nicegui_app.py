@@ -422,7 +422,105 @@ def kpi_card(title: str, value: str, subtitle: str, icon: str, icon_color: str) 
 
 
 # ---------------------------------------------------------------------------
-# 1. UNIFIED LOGIN, PUBLIC SERVICES CATALOG, CLIENT SIGNUP & AGENCY REGISTRATION
+# SHARED TERMS, PRIVACY, ESCROW & PRICING POLICY RENDERER
+# ---------------------------------------------------------------------------
+def render_terms_and_privacy_content() -> None:
+    with ui.column().classes("w-full gap-4"):
+        with ui.row().classes("w-full items-center gap-3 bg-indigo-50 border border-indigo-200 text-indigo-950 p-4 rounded-xl"):
+            ui.icon("gavel", size="28px").classes("text-indigo-700")
+            with ui.column().classes("gap-0.5 flex-1"):
+                ui.label("AcadFlow Platform Terms, Escrow Rules & Privacy Policy").classes("text-base font-bold text-indigo-950")
+                ui.label("Effective November 2026 • Applicable to all Clients, Agencies (Tenants), and Assigned Writers").classes("text-xs text-indigo-800")
+
+        sections = [
+            (
+                "1. Escrow-Powered Payment Protection",
+                "verified_user",
+                "text-emerald-700",
+                "bg-emerald-50 border-emerald-200",
+                [
+                    "All M-Pesa payments initiated inside AcadFlow are held securely in Escrow while your assignment is drafted, quality-checked by the agency, and delivered.",
+                    "Escrow funds are only released when you explicitly click 'Accept Work & Release Escrow' after inspecting your deliverables (or upon formal Super Admin dispute resolution).",
+                    "If an agency fails to deliver or does not meet the agreed initial brief, held escrow funds can be frozen and reviewed by the Super Admin Helpline.",
+                ],
+            ),
+            (
+                "2. Strict Off-Platform Transaction Exclusion (No Dispute or Refund Coverage)",
+                "warning",
+                "text-rose-700",
+                "bg-rose-50 border-rose-200",
+                [
+                    "Any payments, deposits, tips, or side-agreements made outside the AcadFlow M-Pesa STK workflow (e.g., direct personal M-Pesa transfers, cash, or external links) are strictly outside platform protection.",
+                    "Transactions done outside the app are NOT eligible for Escrow protection, Super Admin dispute resolution, quality refunds, or verified agency star ratings.",
+                    "Soliciting or paying off-platform may also result in account suspension.",
+                ],
+            ),
+            (
+                "3. Dynamic Pricing & Urgency Adjustments by Tenants",
+                "schedule",
+                "text-amber-700",
+                "bg-amber-50 border-amber-200",
+                [
+                    "Base prices displayed in the Services Catalog serve as standard turnaround estimates.",
+                    "Prices listed in the app are subject to changes by the Tenant Agency based on deadline urgency (e.g., 6-hour, 12-hour, or 24-hour rush orders), technical complexity, specialized software/data analysis, or page/word count.",
+                    "Any revised quote is clearly reflected on your order prior to final escrow settlement.",
+                ],
+            ),
+            (
+                "4. Post-Submission Scope Changes & Additional Charges",
+                "edit_note",
+                "text-purple-700",
+                "bg-purple-50 border-purple-200",
+                [
+                    "Clients may update assignment instructions inside the Workspace (highlighted in purple for immediate visibility to both the Tenant and Writer).",
+                    "Minor clarifications aligned with the original rubric are covered under standard revisions.",
+                    "New major changes requested after the assignment has been worked on or submitted to the client (such as changing the research topic, adding new chapters/datasets, or altering core methodology) will be subject to additional charges quoted by the Tenant.",
+                ],
+            ),
+            (
+                "5. Data Privacy, Confidentiality & Encryption",
+                "lock",
+                "text-blue-700",
+                "bg-blue-50 border-blue-200",
+                [
+                    "Client identities, uploaded rubrics, draft files, and final deliverables are strictly isolated per Tenant workspace and accessible only to the Client, the Tenant Admin, and the assigned Writer.",
+                    "Sensitive API keys and payment credentials are encrypted at rest using Fernet symmetric encryption, and uploaded documents are fingerprinted with SHA-256 integrity hashes.",
+                    "AcadFlow does not sell or publicly index client briefs or submitted papers.",
+                ],
+            ),
+            (
+                "6. Quality Assurance, Turnitin & Academic Integrity",
+                "fact_check",
+                "text-slate-700",
+                "bg-slate-50 border-slate-200",
+                [
+                    "All writer submissions pass through a mandatory Tenant Admin quality gate before unlocking in the Client Portal.",
+                    "Clients should verify originality reports and formatting requirements before accepting deliverables. Deliverables are provided as research and reference assistance.",
+                ],
+            ),
+            (
+                "7. Super Admin Helpline & Dispute Escalation",
+                "support_agent",
+                "text-teal-700",
+                "bg-teal-50 border-teal-200",
+                [
+                    "If a dispute arises regarding delayed delivery, unresponsive agency support, or unresolved quality concerns on an in-app Escrow order, clients can file an official complaint directly with the Super Admin via the Helpline tab.",
+                    "Super Admins review the immutable Interaction Timeline, purple instruction updates, uploaded files, and M-Pesa ledger to issue a binding resolution.",
+                ],
+            ),
+        ]
+
+        for title, icon_name, icon_cls, card_cls, bullets in sections:
+            with ui.card().classes(f"w-full p-4 rounded-xl border shadow-none {card_cls}"):
+                with ui.row().classes("items-center gap-2 mb-1.5"):
+                    ui.icon(icon_name, size="20px").classes(icon_cls)
+                    ui.label(title).classes("text-sm font-bold text-slate-900")
+                for b in bullets:
+                    ui.label(f"• {b}").classes("text-xs text-slate-700 leading-relaxed pl-2")
+
+
+# ---------------------------------------------------------------------------
+# 1. UNIFIED LOGIN, PUBLIC SERVICES, TERMS/INFO, CLIENT SIGNUP & AGENCY REG
 # ---------------------------------------------------------------------------
 @ui.page("/login")
 def login_page() -> None:
@@ -452,7 +550,7 @@ def login_page() -> None:
         db.close()
 
     with ui.column().classes("w-full min-h-screen items-center justify-center bg-slate-900 p-4"):
-        with ui.card().classes("w-full max-w-2xl p-8 rounded-2xl shadow-2xl bg-white border border-slate-200"):
+        with ui.card().classes("w-full max-w-3xl p-8 rounded-2xl shadow-2xl bg-white border border-slate-200"):
             with ui.row().classes("items-center justify-between w-full mb-1"):
                 with ui.row().classes("items-center gap-3"):
                     ui.icon("school", size="32px").classes("text-emerald-600")
@@ -465,8 +563,8 @@ def login_page() -> None:
                 services_tab = ui.tab("Browse Services", icon="search")
                 client_tab = ui.tab("Client Sign Up", icon="person_add")
                 agency_tab = ui.tab("New Agency", icon="add_business")
+                terms_tab = ui.tab("Terms & Info", icon="gavel")
 
-            # Shared agency selection reference so clicking "Order from Agency" in Browse Services jumps right to Client Sign Up
             selected_agency_holder = {"value": next(iter(rated_tenant_options.keys()), None)}
 
             with ui.tab_panels(tabs, value=login_tab).classes("w-full"):
@@ -535,7 +633,7 @@ def login_page() -> None:
                     with ui.row().classes("w-full items-center justify-between gap-2 mb-2"):
                         with ui.column().classes("gap-0"):
                             ui.label("Explore Services Across All Verified Agencies").classes("text-base font-bold text-slate-900")
-                            ui.label("Search available academic & writing services before creating your client account.").classes("text-xs text-slate-500")
+                            ui.label("Base prices shown below may vary by urgency. Read our Terms & Info tab for full Escrow details.").classes("text-xs text-slate-500")
 
                     svc_search = ui.input(
                         placeholder="Search service (e.g., Dissertation, Essay, Data Analysis, Turnitin, Agency name)..."
@@ -580,7 +678,7 @@ def login_page() -> None:
                                             if s.description:
                                                 ui.label(s.description).classes("text-xs text-slate-600 mt-1")
                                         with ui.column().classes("items-end gap-1"):
-                                            ui.badge(f"KES {float(s.base_price_kes or 0):,.0f}", color="primary").classes("text-xs font-bold")
+                                            ui.badge(f"From KES {float(s.base_price_kes or 0):,.0f}", color="primary").classes("text-xs font-bold")
                                             ui.label(f"{s.turnaround_days} day turnaround").classes("text-[11px] text-slate-500")
                                             ui.button(
                                                 "Select & Sign Up",
@@ -591,13 +689,15 @@ def login_page() -> None:
                     svc_search.on_value_change(lambda _: render_public_services())
                     render_public_services()
 
-                # --- TAB 3: CLIENT SIGN UP (WITH SELECTED AGENCY SERVICES PREVIEW + ESCROW NOTICE) ---
+                # --- TAB 3: CLIENT SIGN UP ---
                 with ui.tab_panel(client_tab).classes("p-0"):
-                    with ui.row().classes("w-full items-center gap-2 bg-emerald-50 border border-emerald-200 text-emerald-950 p-2.5 rounded-lg mb-3"):
-                        ui.icon("verified_user", size="18px").classes("text-emerald-700")
-                        ui.label(
-                            "Payments made inside AcadFlow are held in Escrow until you click Accept Work."
-                        ).classes("text-xs font-medium")
+                    with ui.row().classes("w-full items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 text-emerald-950 p-2.5 rounded-lg mb-3"):
+                        with ui.row().classes("items-center gap-2"):
+                            ui.icon("verified_user", size="18px").classes("text-emerald-700")
+                            ui.label(
+                                "Payments made inside AcadFlow are held in Escrow until you click Accept Work."
+                            ).classes("text-xs font-medium")
+                        ui.button("Read Terms & Privacy", on_click=lambda: tabs.set_value(terms_tab)).props("flat dense color=primary").classes("text-xs font-bold")
 
                     agency_sel = ui.select(
                         rated_tenant_options,
@@ -639,11 +739,15 @@ def login_page() -> None:
                     reg_name = ui.input("Full Name").classes("w-full mb-2.5").props("outlined dense")
                     reg_email = ui.input("Email Address", placeholder="client@example.com").classes("w-full mb-2.5").props("outlined dense")
                     reg_phone = ui.input("Phone / M-Pesa Number", placeholder="0712345678 or 254712345678").classes("w-full mb-2.5").props("outlined dense")
-                    reg_pass = ui.input("Create Password", password=True, password_toggle_button=True).classes("w-full mb-4").props("outlined dense")
+                    reg_pass = ui.input("Create Password", password=True, password_toggle_button=True).classes("w-full mb-2").props("outlined dense")
+                    agree_terms_chk = ui.checkbox("I agree to AcadFlow's Escrow Terms, Dynamic Pricing & Privacy Policy").classes("text-xs text-slate-700 mb-3")
 
                     def handle_client_register() -> None:
                         if not agency_sel.value or not reg_name.value or not reg_email.value or not reg_phone.value or not reg_pass.value:
                             ui.notify("All fields (including phone number and email) are required.", type="warning")
+                            return
+                        if not agree_terms_chk.value:
+                            ui.notify("Please agree to the Terms & Conditions and Privacy Policy.", type="warning")
                             return
                         norm_phone = normalize_kenyan_phone(reg_phone.value)
                         if len(norm_phone) < 10:
@@ -724,6 +828,11 @@ def login_page() -> None:
                         "w-full py-2.5 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800"
                     )
 
+                # --- TAB 5: PUBLIC INFORMATION PAGE (TERMS, ESCROW & PRIVACY) ---
+                with ui.tab_panel(terms_tab).classes("p-0"):
+                    with ui.column().classes("w-full max-h-96 overflow-y-auto pr-1"):
+                        render_terms_and_privacy_content()
+
 
 # ---------------------------------------------------------------------------
 # 2. SUPER ADMIN PLATFORM CONSOLE
@@ -752,7 +861,7 @@ def superadmin_page() -> None:
         with ui.tabs().classes("w-full bg-white rounded-xl border border-slate-200 px-2 shadow-sm") as sa_tabs:
             sa_tenants_tab = ui.tab("Agencies & Workspaces", icon="business")
             sa_users_tab = ui.tab("Platform Staff & Users", icon="manage_accounts")
-            sa_tickets_tab = ui.tab("Support Desk", icon="support_agent")
+            sa_tickets_tab = ui.tab("Support & Client Helpline", icon="support_agent")
             sa_plans_tab = ui.tab("Subscription Plans & Billing", icon="workspace_premium")
             sa_comms_tab = ui.tab("Broadcasts & Email Logs", icon="campaign")
 
@@ -988,7 +1097,7 @@ def superadmin_page() -> None:
 
                 render_sa_users()
 
-            # --- SA Tab 3: Support Desk ---
+            # --- SA Tab 3: Support & Client Helpline Desk ---
             with ui.tab_panel(sa_tickets_tab).classes("p-0"):
                 sa_tk_box = ui.column().classes("w-full gap-4")
 
@@ -1002,31 +1111,43 @@ def superadmin_page() -> None:
 
                     with sa_tk_box:
                         with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
-                            ui.label("Tenant Support Tickets").classes("text-lg font-bold text-slate-900 mb-3")
+                            ui.label("Tenant Support Tickets & Client Helpline Complaints").classes("text-lg font-bold text-slate-900 mb-3")
                             if not tickets:
-                                ui.label("No support tickets submitted yet.").classes("text-sm text-slate-500")
+                                ui.label("No support tickets or client complaints submitted yet.").classes("text-sm text-slate-500")
                             for tk in tickets:
-                                with ui.card().classes("w-full p-4 mb-3 border border-slate-200 shadow-none bg-slate-50"):
+                                is_client_complaint = "[CLIENT HELPLINE" in (tk.subject or "").upper()
+                                card_bg = "bg-rose-50/40 border-rose-200" if is_client_complaint else "bg-slate-50 border-slate-200"
+                                with ui.card().classes(f"w-full p-4 mb-3 border shadow-none {card_bg}"):
                                     with ui.row().classes("w-full items-center justify-between mb-1"):
-                                        ui.label(f"#{tk.id} • {tk.business_name} — {tk.subject}").classes("font-bold text-sm text-slate-900")
+                                        with ui.row().classes("items-center gap-2"):
+                                            if is_client_complaint:
+                                                ui.badge("CLIENT COMPLAINT", color="negative").classes("text-[10px] font-bold")
+                                            ui.label(f"#{tk.id} • {tk.business_name} — {tk.subject}").classes("font-bold text-sm text-slate-900")
                                         ui.badge(tk.status, color="emerald" if tk.status == "Resolved" else "amber")
-                                    ui.label(tk.description or "").classes("text-sm text-slate-700 mb-2")
-                                    reply_in = ui.input("Super Admin Reply", value=tk.admin_reply or "").props("outlined dense bg-color=white").classes("w-full mb-2")
+                                    ui.label(tk.description or "").classes("text-sm text-slate-700 mb-2 whitespace-pre-line")
+                                    reply_in = ui.input("Super Admin Resolution / Reply", value=tk.admin_reply or "").props("outlined dense bg-color=white").classes("w-full mb-2")
 
-                                    def save_reply(ticket_id: int = tk.id, inp=reply_in) -> None:
-                                        db = SessionLocal()
-                                        try:
-                                            item = db.query(SupportTicket).filter(SupportTicket.id == ticket_id).first()
-                                            if item:
-                                                item.admin_reply = (inp.value or "").strip()
-                                                item.status = "Resolved"
-                                                db.commit()
-                                                ui.notify(f"Reply sent & Ticket #{ticket_id} resolved!", type="positive")
-                                                render_sa_tickets()
-                                        finally:
-                                            db.close()
+                                    with ui.row().classes("items-center gap-2"):
+                                        def save_reply(ticket_id: int = tk.id, inp=reply_in) -> None:
+                                            db = SessionLocal()
+                                            try:
+                                                item = db.query(SupportTicket).filter(SupportTicket.id == ticket_id).first()
+                                                if item:
+                                                    item.admin_reply = (inp.value or "").strip()
+                                                    item.status = "Resolved"
+                                                    db.commit()
+                                                    ui.notify(f"Resolution sent & Ticket #{ticket_id} marked Resolved!", type="positive")
+                                                    render_sa_tickets()
+                                            finally:
+                                                db.close()
 
-                                    ui.button("Send Reply & Mark Resolved", icon="check_circle", on_click=save_reply).classes("bg-emerald-600 text-white text-xs")
+                                        ui.button("Send Resolution & Mark Resolved", icon="check_circle", on_click=save_reply).classes("bg-emerald-600 text-white text-xs")
+                                        if tk.tenant_id:
+                                            ui.button(
+                                                "Inspect Agency Workspace",
+                                                icon="open_in_new",
+                                                on_click=lambda tid=tk.tenant_id: inspect_tenant(tid),
+                                            ).props("outline dense color=primary").classes("text-xs")
 
                 render_sa_tickets()
 
@@ -1254,6 +1375,8 @@ def dashboard_page(tenant_id: int | None = None) -> None:
     business_name = nicegui_app.storage.user.get("business_name", "AcadFlow Agency")
     tier = nicegui_app.storage.user.get("tier", "Starter")
     full_name = nicegui_app.storage.user.get("full_name", "User")
+    user_email = nicegui_app.storage.user.get("email", "")
+    user_phone = nicegui_app.storage.user.get("phone_number", "")
     role = (nicegui_app.storage.user.get("role") or "Admin").strip()
     is_client = role.lower() == "client"
     is_writer = role.lower() == "writer"
@@ -1308,6 +1431,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     d for d in docs if d.doc_category in ("Draft Submission", "Final Deliverable", "Turnitin Report")
                 ]
 
+                # Extract purple client instruction updates from logs so Tenant & Writer always see them clearly
+                instruction_updates = [
+                    lg for lg in logs if "CLIENT UPDATED INSTRUCTIONS" in (lg.action_note or "").upper()
+                ]
+
                 if is_client:
                     visible_docs = [
                         d for d in docs
@@ -1327,7 +1455,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 with ws_body:
                     # Header with highlighted current status badge & Escrow state
                     with ui.row().classes("w-full items-start justify-between gap-3"):
-                        with ui.column().classes("gap-1"):
+                        with ui.column().classes("gap-1 flex-1"):
                             with ui.row().classes("items-center gap-2 flex-wrap"):
                                 ui.label(f"{asg.ref_number} — {asg.title}").classes("text-lg font-bold text-slate-900")
                                 ui.badge(asg.status or "Pending", color=get_status_badge_color(asg.status)).classes("text-xs font-semibold px-2.5 py-0.5")
@@ -1342,8 +1470,119 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.badge("PAID IN FULL", color="emerald").classes("text-[10px] font-bold")
                                 else:
                                     ui.badge(f"BALANCE DUE: KES {balance_due:,.0f}", color="red").classes("text-[10px] font-bold")
-                            ui.label(asg.description or "No brief provided.").classes("text-xs text-slate-500")
                         ui.button(icon="close", on_click=workspace_dialog.close).props("flat round dense")
+
+                    # Assignment Instructions Box (Purple styling when updated by client, seen by Tenant & Writer)
+                    has_purple_updates = len(instruction_updates) > 0
+                    instr_card_cls = (
+                        "bg-purple-50 border-2 border-purple-400"
+                        if has_purple_updates
+                        else "bg-slate-50 border border-slate-200"
+                    )
+                    with ui.card().classes(f"w-full p-3.5 rounded-xl shadow-none {instr_card_cls}"):
+                        with ui.row().classes("w-full items-center justify-between gap-2 mb-1"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.icon("description", size="18px").classes("text-purple-700" if has_purple_updates else "text-slate-600")
+                                ui.label("Assignment Instructions & Rubric").classes(
+                                    "text-xs font-bold uppercase tracking-wide text-purple-900" if has_purple_updates else "text-xs font-bold uppercase tracking-wide text-slate-700"
+                                )
+                                if has_purple_updates:
+                                    ui.badge("UPDATED BY CLIENT", color="purple").classes("text-[10px] font-bold")
+
+                            if is_client and asg.status != "Cancelled":
+                                def open_edit_instructions_modal() -> None:
+                                    with ui.dialog() as instr_dlg, ui.card().classes("w-full max-w-lg p-6 rounded-2xl"):
+                                        ui.label(f"Update Instructions — {asg.ref_number}").classes("text-lg font-bold text-purple-950 mb-1")
+                                        ui.label(
+                                            "Your updated instructions will appear in purple and notify both the Agency Admin and Assigned Writer immediately."
+                                        ).classes("text-xs text-purple-800 bg-purple-50 border border-purple-200 p-2.5 rounded-lg mb-3")
+
+                                        if asg.status in ("Under Review", "Awaiting Client Acceptance", "Completed"):
+                                            with ui.row().classes("w-full items-center gap-2 bg-amber-50 border border-amber-300 text-amber-950 p-2.5 rounded-lg mb-3"):
+                                                ui.icon("warning", size="18px").classes("text-amber-700")
+                                                ui.label(
+                                                    "Note: Work has already been submitted/reviewed. Major scope changes after submission may attract additional charges from the agency."
+                                                ).classes("text-xs font-medium")
+
+                                        updated_instr_in = ui.textarea(
+                                            "Updated Assignment Instructions",
+                                            value=asg.description or "",
+                                        ).props("outlined dense rows=6").classes("w-full mb-4")
+
+                                        def save_updated_instructions() -> None:
+                                            new_txt = (updated_instr_in.value or "").strip()
+                                            if not new_txt:
+                                                ui.notify("Instructions cannot be empty.", type="warning")
+                                                return
+                                            db = SessionLocal()
+                                            try:
+                                                item = db.query(Assignment).filter(Assignment.id == asg.id).first()
+                                                if not item:
+                                                    return
+                                                item.description = new_txt
+                                                stamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M")
+                                                db.add(
+                                                    AssignmentLog(
+                                                        tenant_id=asg_tid,
+                                                        assignment_id=item.id,
+                                                        actor_name=full_name,
+                                                        action_note=f"CLIENT UPDATED INSTRUCTIONS ({stamp}): {new_txt}",
+                                                    )
+                                                )
+                                                # Post purple-visible notice in both Client-Agency and Team channels so Tenant & Writer both see it
+                                                db.add(
+                                                    AssignmentMessage(
+                                                        tenant_id=asg_tid,
+                                                        assignment_id=item.id,
+                                                        sender_name=full_name,
+                                                        sender_role="Client",
+                                                        channel="Client-Agency",
+                                                        message_text=f"[UPDATED INSTRUCTIONS] {new_txt}",
+                                                    )
+                                                )
+                                                db.add(
+                                                    AssignmentMessage(
+                                                        tenant_id=asg_tid,
+                                                        assignment_id=item.id,
+                                                        sender_name=full_name,
+                                                        sender_role="Client",
+                                                        channel="Team",
+                                                        message_text=f"[CLIENT UPDATED INSTRUCTIONS] {new_txt}",
+                                                    )
+                                                )
+                                                db.commit()
+                                                ui.notify("Instructions updated in purple for the Tenant & Writer!", type="positive")
+                                                instr_dlg.close()
+                                                render_orders()
+                                                refresh_workspace()
+                                            finally:
+                                                db.close()
+
+                                        with ui.row().classes("w-full justify-end gap-2"):
+                                            ui.button("Cancel", on_click=instr_dlg.close).props("flat")
+                                            ui.button("Save Purple Update", icon="save", on_click=save_updated_instructions).classes("bg-purple-700 text-white")
+                                    instr_dlg.open()
+
+                                ui.button(
+                                    "Update Instructions",
+                                    icon="edit",
+                                    on_click=open_edit_instructions_modal,
+                                ).props("dense unelevated color=purple").classes("text-xs font-semibold")
+
+                        ui.label(asg.description or "No brief provided.").classes(
+                            "text-sm font-medium text-purple-900 whitespace-pre-line"
+                            if has_purple_updates
+                            else "text-xs text-slate-600 whitespace-pre-line"
+                        )
+
+                        if instruction_updates:
+                            with ui.column().classes("w-full gap-1.5 mt-2 pt-2 border-t border-purple-200"):
+                                ui.label("Client Instruction Update History (Visible to Tenant & Writer):").classes("text-[11px] font-bold text-purple-800")
+                                for upd in instruction_updates[:3]:
+                                    ts_u = upd.timestamp.strftime("%Y-%m-%d %H:%M") if upd.timestamp else ""
+                                    ui.label(f"• [{ts_u}] {upd.action_note}").classes(
+                                        "text-xs font-semibold text-purple-900 bg-purple-100/80 border border-purple-300 rounded px-2.5 py-1 whitespace-pre-line"
+                                    )
 
                     # Prominent Escrow & Platform Protection Banner on EVERY order
                     with ui.row().classes("w-full items-center gap-2.5 bg-indigo-50 border border-indigo-200 text-indigo-950 px-3.5 py-2.5 rounded-xl"):
@@ -1467,8 +1706,10 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                         return
                                     old_status = item.status
                                     old_writer = item.staff_id
-                                    item.quoted_cost_kes = float(quote_edit.value or 0)
-                                    bal_now = max(float(item.quoted_cost_kes or 0) - float(item.amount_paid_kes or 0), 0.0)
+                                    old_quote = float(item.quoted_cost_kes or 0)
+                                    new_quote = float(quote_edit.value or 0)
+                                    item.quoted_cost_kes = new_quote
+                                    bal_now = max(new_quote - float(item.amount_paid_kes or 0), 0.0)
                                     item_logs = db.query(AssignmentLog).filter(AssignmentLog.assignment_id == item.id).all()
                                     accepted_now = has_client_accepted_work(item_logs)
 
@@ -1504,10 +1745,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                             )
                                         )
 
+                                    quote_note = f" | Quote updated: KES {old_quote:,.0f} -> KES {new_quote:,.0f}" if abs(new_quote - old_quote) > 0.01 else ""
                                     note = (
-                                        f"STATUS CHANGED (Admin Approved): {old_status} -> {item.status} (Released deliverables to Client)"
+                                        f"STATUS CHANGED (Admin Approved): {old_status} -> {item.status} (Released deliverables to Client){quote_note}"
                                         if approve_release
-                                        else f"STATUS CHANGED (Admin): {old_status} -> {item.status}"
+                                        else f"STATUS CHANGED (Admin): {old_status} -> {item.status}{quote_note}"
                                     )
                                     db.add(
                                         AssignmentLog(
@@ -1565,7 +1807,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.button("Approve Writer Uploads", icon="verified", on_click=lambda: save_workflow(True)).classes("bg-emerald-600 text-white text-xs font-semibold")
 
                     else:
-                        # CLIENT PORTAL WORKSPACE BAR: Escrow Deposit/Payment + Accept Work + Request Revision
+                        # CLIENT PORTAL WORKSPACE BAR
                         if not is_paid_in_full:
                             with ui.row().classes("w-full items-center justify-between bg-rose-50 border border-rose-300 p-3.5 rounded-xl"):
                                 with ui.row().classes("items-center gap-2.5"):
@@ -1786,12 +2028,23 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.label("No messages in this channel yet.").classes("text-xs text-slate-400 p-2")
                                 for m in visible_msgs:
                                     r_low = (m.sender_role or "").lower()
-                                    card_border = "border-l-4 border-emerald-500" if r_low == "client" else ("border-l-4 border-purple-500" if r_low == "writer" else "border-l-4 border-blue-600")
-                                    with ui.card().classes(f"w-full p-2.5 shadow-none border border-slate-200 bg-white {card_border}"):
+                                    is_purple_instr_msg = "[UPDATED INSTRUCTIONS]" in (m.message_text or "").upper() or "[CLIENT UPDATED INSTRUCTIONS]" in (m.message_text or "").upper()
+                                    if is_purple_instr_msg:
+                                        card_style_msg = "bg-purple-50 border-l-4 border-purple-600 border-purple-300"
+                                        txt_style_msg = "text-sm font-semibold text-purple-900"
+                                    else:
+                                        card_border = "border-l-4 border-emerald-500" if r_low == "client" else ("border-l-4 border-purple-500" if r_low == "writer" else "border-l-4 border-blue-600")
+                                        card_style_msg = f"bg-white border-slate-200 {card_border}"
+                                        txt_style_msg = "text-sm text-slate-800"
+
+                                    with ui.card().classes(f"w-full p-2.5 shadow-none border {card_style_msg}"):
                                         with ui.row().classes("w-full justify-between items-center"):
                                             ui.label(f"{m.sender_name} ({m.sender_role})").classes("text-xs font-bold text-slate-700")
-                                            ui.badge(m.channel or "Client-Agency", color="blue" if (m.channel or "Client-Agency") == "Client-Agency" else "purple").classes("text-[10px]")
-                                        ui.label(m.message_text).classes("text-sm text-slate-800")
+                                            ui.badge(
+                                                "INSTRUCTION UPDATE" if is_purple_instr_msg else (m.channel or "Client-Agency"),
+                                                color="purple" if is_purple_instr_msg else ("blue" if (m.channel or "Client-Agency") == "Client-Agency" else "indigo"),
+                                            ).classes("text-[10px]")
+                                        ui.label(m.message_text).classes(txt_style_msg)
 
                             with ui.row().classes("w-full items-center gap-2"):
                                 if is_tenant_admin or is_superadmin:
@@ -1833,22 +2086,31 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 note_txt = lg.action_note or ""
                                 note_low = note_txt.lower()
 
-                                if "accepted" in note_low or "completed" in note_low or "paid" in note_low or "settled" in note_low:
+                                if "client updated instructions" in note_low:
+                                    card_style = "bg-purple-50 border-l-4 border-purple-600 border-purple-300"
+                                    tag_label = "CLIENT INSTRUCTION UPDATE"
+                                    tag_color = "purple"
+                                    note_cls = "text-xs font-semibold text-purple-900 mt-1 whitespace-pre-line"
+                                elif "accepted" in note_low or "completed" in note_low or "paid" in note_low or "settled" in note_low:
                                     card_style = "bg-emerald-50 border-l-4 border-emerald-600 border-emerald-200"
                                     tag_label = "ACCEPTED / CLOSED"
                                     tag_color = "positive"
+                                    note_cls = "text-xs font-medium text-slate-800 mt-1"
                                 elif "revision" in note_low or "reminder" in note_low or "payout stk" in note_low:
                                     card_style = "bg-amber-50 border-l-4 border-amber-500 border-amber-200"
                                     tag_label = "ACTION REQUIRED"
                                     tag_color = "warning"
+                                    note_cls = "text-xs font-medium text-slate-800 mt-1"
                                 elif "status changed" in note_low or "approved" in note_low or "assigned" in note_low:
                                     card_style = "bg-blue-50 border-l-4 border-blue-600 border-blue-200"
                                     tag_label = "STATUS UPDATE"
                                     tag_color = "primary"
+                                    note_cls = "text-xs font-medium text-slate-800 mt-1"
                                 else:
                                     card_style = "bg-slate-50 border-l-4 border-slate-400 border-slate-200"
                                     tag_label = "ACTIVITY"
                                     tag_color = "blue-grey"
+                                    note_cls = "text-xs font-medium text-slate-800 mt-1"
 
                                 with ui.card().classes(f"w-full p-3 shadow-none border {card_style}"):
                                     with ui.row().classes("w-full items-center justify-between gap-2"):
@@ -1858,7 +2120,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                                 ui.badge("LATEST", color="dark").classes("text-[10px]")
                                             ui.label(lg.actor_name or "System").classes("text-xs font-bold text-slate-900")
                                         ui.label(ts).classes("text-[11px] text-slate-500")
-                                    ui.label(note_txt).classes("text-xs font-medium text-slate-800 mt-1")
+                                    ui.label(note_txt).classes(note_cls)
 
                         if is_client or review:
                             with ui.tab_panel(t_rev).classes("p-2 gap-3"):
@@ -1951,6 +2213,9 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 tab_team = ui.tab("Team & Clients", icon="groups")
                 tab_services = ui.tab("Services Catalog", icon="category")
                 tab_settings = ui.tab("Subscription, M-Pesa & Support", icon="workspace_premium")
+            if is_client:
+                tab_helpline = ui.tab("Super Admin Helpline", icon="support_agent")
+            tab_terms_info = ui.tab("Terms, Escrow & Privacy", icon="gavel")
 
         with ui.tab_panels(main_tabs, value=tab_orders).classes("w-full bg-transparent p-0"):
             # ===============================================================
@@ -2017,9 +2282,11 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                         all_logs = db.query(AssignmentLog).filter(AssignmentLog.tenant_id == active_tid).order_by(AssignmentLog.id.desc()).all()
 
                         latest_log_by_asg: dict[int, str] = {}
+                        latest_is_purple_by_asg: dict[int, bool] = {}
                         for lg in all_logs:
                             if lg.assignment_id not in latest_log_by_asg:
                                 latest_log_by_asg[lg.assignment_id] = f"{lg.actor_name}: {lg.action_note}"
+                                latest_is_purple_by_asg[lg.assignment_id] = "CLIENT UPDATED INSTRUCTIONS" in (lg.action_note or "").upper()
 
                         writer_doc_counts: dict[int, int] = {}
                         for d in docs_all:
@@ -2069,7 +2336,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                             with ui.row().classes("w-full items-center justify-between mb-4"):
                                 with ui.column().classes("gap-0"):
                                     ui.label("My Submitted Assignments" if is_client else ("Assigned Tasks" if is_writer else "Client Assignments")).classes("text-lg font-bold text-slate-900")
-                                    ui.label("Open 'Workspace' to review deliverables, accept work & release escrow, track status updates, or pay via M-Pesa.").classes("text-xs text-slate-500")
+                                    ui.label("Open 'Workspace' to review deliverables, update instructions (in purple), accept work & release escrow, or pay via M-Pesa.").classes("text-xs text-slate-500")
                                 search_box = ui.input(placeholder="Search ref #, title, or status...").props("outlined dense clearable").classes("w-64")
 
                             rows = [
@@ -2083,6 +2350,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     "status": a.status,
                                     "status_color": get_status_badge_color(a.status),
                                     "latest_activity": latest_log_by_asg.get(a.id, "Order created"),
+                                    "is_purple_update": latest_is_purple_by_asg.get(a.id, False),
                                     "uploads": writer_doc_counts.get(a.id, 0),
                                     "deadline": a.deadline.strftime("%Y-%m-%d %H:%M") if a.deadline else "—",
                                     "quoted": f"{float(a.quoted_cost_kes or 0):,.0f}",
@@ -2124,7 +2392,10 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                 "body-cell-latest_activity",
                                 r"""
                                 <q-td :props="props" style="max-width: 240px; white-space: normal;">
-                                    <div class="text-caption text-weight-medium text-slate-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                                    <div v-if="props.row.is_purple_update" class="text-caption text-weight-bold text-purple-900 bg-purple-50 border border-purple-300 rounded px-2 py-1">
+                                        {{ props.row.latest_activity }}
+                                    </div>
+                                    <div v-else class="text-caption text-weight-medium text-slate-700 bg-amber-50 border border-amber-200 rounded px-2 py-1">
                                         {{ props.row.latest_activity }}
                                     </div>
                                 </q-td>
@@ -2531,7 +2802,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     render_team()
 
                 # ===============================================================
-                # TAB 5: SERVICES CATALOG
+                # TAB 5: SERVICES CATALOG (ADD, UPDATE & DELETE SERVICES)
                 # ===============================================================
                 with ui.tab_panel(tab_services).classes("p-0"):
                     services_container = ui.column().classes("w-full gap-4")
@@ -2544,6 +2815,65 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                             services = db.query(Service).filter(Service.tenant_id == active_tid).order_by(Service.id.desc()).all()
                         finally:
                             db.close()
+
+                        def open_edit_service_modal(row: dict) -> None:
+                            with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
+                                ui.label("Update Service Package").classes("text-lg font-bold text-slate-900 mb-3")
+                                ed_title = ui.input("Service Title", value=row["title"]).props("outlined dense").classes("w-full mb-3")
+                                ed_desc = ui.textarea("Description", value="" if row["description"] == "—" else row["description"]).props("outlined dense rows=3").classes("w-full mb-3")
+                                ed_price = ui.number("Base Price (KES)", value=float(row["price_num"]), min=1).props("outlined dense").classes("w-full mb-3")
+                                ed_days = ui.number("Turnaround (Days)", value=int(row["days_num"]), min=1).props("outlined dense").classes("w-full mb-4")
+
+                                def save_service_edit() -> None:
+                                    if not (ed_title.value or "").strip():
+                                        ui.notify("Service title is required.", type="warning")
+                                        return
+                                    db = SessionLocal()
+                                    try:
+                                        svc = db.query(Service).filter(Service.tenant_id == active_tid, Service.id == int(row["id"])).first()
+                                        if svc:
+                                            svc.title = ed_title.value.strip()
+                                            svc.description = (ed_desc.value or "").strip()
+                                            svc.base_price_kes = float(ed_price.value or 0)
+                                            svc.turnaround_days = int(ed_days.value or 3)
+                                            db.commit()
+                                            ui.notify("Service package updated!", type="positive")
+                                        dlg.close()
+                                        render_services()
+                                    finally:
+                                        db.close()
+
+                                with ui.row().classes("w-full justify-end gap-2"):
+                                    ui.button("Cancel", on_click=dlg.close).props("flat")
+                                    ui.button("Save Changes", icon="save", on_click=save_service_edit).classes("bg-slate-900 text-white")
+                            dlg.open()
+
+                        def confirm_delete_service(row: dict) -> None:
+                            with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-6 rounded-2xl"):
+                                ui.label(f"Delete Service: {row['title']}?").classes("text-lg font-bold text-slate-900 mb-2")
+                                ui.label("This service will be removed from your public agency catalog. Existing orders referencing it will remain intact.").classes("text-xs text-slate-600 mb-4")
+
+                                def do_delete_service() -> None:
+                                    db = SessionLocal()
+                                    try:
+                                        db.query(Assignment).filter(
+                                            Assignment.tenant_id == active_tid,
+                                            Assignment.service_id == int(row["id"]),
+                                        ).update({"service_id": None})
+                                        svc = db.query(Service).filter(Service.tenant_id == active_tid, Service.id == int(row["id"])).first()
+                                        if svc:
+                                            db.delete(svc)
+                                            db.commit()
+                                            ui.notify(f"Deleted '{row['title']}' from catalog.", type="positive")
+                                        dlg.close()
+                                        render_services()
+                                    finally:
+                                        db.close()
+
+                                with ui.row().classes("w-full justify-end gap-2"):
+                                    ui.button("Cancel", on_click=dlg.close).props("flat")
+                                    ui.button("Delete Service", icon="delete", on_click=do_delete_service).classes("bg-red-600 text-white")
+                            dlg.open()
 
                         with services_container:
                             with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
@@ -2578,24 +2908,40 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                                     ui.button("Add Service", icon="add", on_click=add_service).classes("bg-slate-900 text-white")
 
                             with ui.card().classes("w-full p-5 rounded-xl bg-white border border-slate-200 shadow-sm"):
-                                ui.label("Service Packages").classes("text-lg font-bold text-slate-900 mb-3")
+                                ui.label("Service Packages (Update or Delete)").classes("text-lg font-bold text-slate-900 mb-3")
                                 rows = [
                                     {
                                         "id": s.id,
                                         "title": s.title,
                                         "description": s.description or "—",
+                                        "price_num": float(s.base_price_kes or 0),
                                         "price": f"{float(s.base_price_kes or 0):,.0f}",
+                                        "days_num": int(s.turnaround_days or 3),
                                         "days": f"{s.turnaround_days} days",
                                     }
                                     for s in services
                                 ]
                                 cols = [
-                                    {"name": "title", "label": "Service", "field": "title", "align": "left"},
+                                    {"name": "title", "label": "Service", "field": "title", "align": "left", "sortable": True},
                                     {"name": "description", "label": "Description", "field": "description", "align": "left"},
-                                    {"name": "price", "label": "Base Price (KES)", "field": "price", "align": "right"},
+                                    {"name": "price", "label": "Base Price (KES)", "field": "price", "align": "right", "sortable": True},
                                     {"name": "days", "label": "Turnaround", "field": "days", "align": "right"},
+                                    {"name": "actions", "label": "Actions", "field": "actions", "align": "center"},
                                 ]
-                                ui.table(columns=cols, rows=rows, row_key="id").classes("w-full flat")
+                                svc_table = ui.table(columns=cols, rows=rows, row_key="id", pagination=10).classes("w-full flat")
+                                svc_table.add_slot(
+                                    "body-cell-actions",
+                                    r"""
+                                    <q-td :props="props" class="q-gutter-xs no-wrap">
+                                        <q-btn size="sm" unelevated color="primary" text-color="white" icon="edit" label="Edit"
+                                               @click.stop="$parent.$emit('edit_svc', props.row)" />
+                                        <q-btn size="sm" unelevated color="negative" text-color="white" icon="delete" label="Delete"
+                                               @click.stop="$parent.$emit('del_svc', props.row)" />
+                                    </q-td>
+                                    """,
+                                )
+                                svc_table.on("edit_svc", lambda e: open_edit_service_modal(e.args))
+                                svc_table.on("del_svc", lambda e: confirm_delete_service(e.args))
 
                     render_services()
 
@@ -2835,6 +3181,149 @@ def dashboard_page(tenant_id: int | None = None) -> None:
 
                     render_settings()
 
+            # ===============================================================
+            # TAB: CLIENT SUPER ADMIN HELPLINE (FILE COMPLAINTS & DISPUTES)
+            # ===============================================================
+            if is_client:
+                with ui.tab_panel(tab_helpline).classes("p-0"):
+                    helpline_box = ui.column().classes("w-full gap-6")
+
+                    def render_client_helpline() -> None:
+                        helpline_box.clear()
+                        active_tid = nicegui_app.storage.user.get("tenant_id", tenant_id)
+                        db = SessionLocal()
+                        try:
+                            client_orders = (
+                                db.query(Assignment)
+                                .filter(Assignment.tenant_id == active_tid, Assignment.client_id == user_id)
+                                .order_by(Assignment.id.desc())
+                                .all()
+                            )
+                            order_opts = {
+                                a.ref_number: f"{a.ref_number} — {a.title} ({a.status})"
+                                for a in client_orders
+                            }
+                            all_tenant_tickets = (
+                                db.query(SupportTicket)
+                                .filter(SupportTicket.tenant_id == active_tid)
+                                .order_by(SupportTicket.id.desc())
+                                .all()
+                            )
+                            # Filter tickets filed by this client
+                            client_marker = f"({user_email.lower()})" if user_email else f"[{full_name.lower()}]"
+                            my_complaints = [
+                                tk for tk in all_tenant_tickets
+                                if "[CLIENT HELPLINE" in (tk.subject or "").upper()
+                                and (
+                                    (user_email and user_email.lower() in (tk.description or "").lower())
+                                    or f"client: {full_name.lower()}" in (tk.description or "").lower()
+                                )
+                            ]
+                        finally:
+                            db.close()
+
+                        with helpline_box:
+                            with ui.grid(columns=2).classes("w-full gap-6"):
+                                with ui.card().classes("p-6 rounded-xl bg-white border border-slate-200 shadow-sm"):
+                                    with ui.row().classes("items-center gap-2 mb-1"):
+                                        ui.icon("support_agent", size="24px").classes("text-rose-600")
+                                        ui.label("AcadFlow Super Admin Helpline").classes("text-lg font-bold text-slate-900")
+                                    ui.label(
+                                        "File an official complaint or Escrow dispute directly with the AcadFlow Platform Super Admin."
+                                    ).classes("text-xs text-slate-500 mb-3")
+
+                                    with ui.row().classes("w-full items-center gap-2 bg-amber-50 border border-amber-200 text-amber-950 p-3 rounded-lg mb-4"):
+                                        ui.icon("info", size="18px").classes("text-amber-700")
+                                        ui.label(
+                                            "Reminder: Only orders paid through AcadFlow M-Pesa Escrow are eligible for financial refunds or dispute intervention."
+                                        ).classes("text-xs font-medium")
+
+                                    cat_sel = ui.select(
+                                        [
+                                            "Missed Deadline / Agency Unresponsive",
+                                            "Quality / Rubric Discrepancy (Escrow Dispute)",
+                                            "Unexpected Price / Scope Charge Dispute",
+                                            "Off-Platform Payment Solicitation Report",
+                                            "General Platform / Technical Issue",
+                                        ],
+                                        value="Quality / Rubric Discrepancy (Escrow Dispute)",
+                                        label="Complaint Category",
+                                    ).props("outlined dense").classes("w-full mb-3")
+
+                                    ref_sel = ui.select(
+                                        order_opts,
+                                        label="Related Assignment Reference (Optional)",
+                                    ).props("outlined dense clearable").classes("w-full mb-3")
+
+                                    comp_subj = ui.input("Complaint Summary / Subject", placeholder="e.g., Delayed delivery on dissertation chapter").props("outlined dense").classes("w-full mb-3")
+                                    comp_desc = ui.textarea(
+                                        "Detailed Complaint Description",
+                                        placeholder="Describe what happened, dates, and what resolution you are requesting...",
+                                    ).props("outlined dense rows=4").classes("w-full mb-4")
+
+                                    def submit_client_complaint() -> None:
+                                        if not (comp_subj.value or "").strip() or not (comp_desc.value or "").strip():
+                                            ui.notify("Please enter both a subject and detailed description.", type="warning")
+                                            return
+                                        db = SessionLocal()
+                                        try:
+                                            ref_part = f" | Order: {ref_sel.value}" if ref_sel.value else ""
+                                            full_subj = f"[CLIENT HELPLINE] {cat_sel.value}{ref_part} — {comp_subj.value.strip()}"
+                                            full_desc = (
+                                                f"Client: {full_name} ({user_email or 'No email'} | Phone: {user_phone or 'N/A'})\n"
+                                                f"Agency: {business_name} (Tenant #{active_tid}){ref_part}\n\n"
+                                                f"{comp_desc.value.strip()}"
+                                            )
+                                            db.add(
+                                                SupportTicket(
+                                                    tenant_id=active_tid,
+                                                    business_name=f"{business_name} (Client: {full_name})",
+                                                    subject=full_subj,
+                                                    description=full_desc,
+                                                    status="Open",
+                                                )
+                                            )
+                                            db.commit()
+                                            ui.notify("Complaint escalated directly to the Super Admin Helpline!", type="positive")
+                                            render_client_helpline()
+                                        finally:
+                                            db.close()
+
+                                    ui.button(
+                                        "Submit Complaint to Super Admin",
+                                        icon="send",
+                                        on_click=submit_client_complaint,
+                                    ).classes("w-full bg-rose-600 text-white font-semibold")
+
+                                with ui.card().classes("p-6 rounded-xl bg-white border border-slate-200 shadow-sm"):
+                                    ui.label("My Helpline Complaints & Super Admin Responses").classes("text-lg font-bold text-slate-900 mb-1")
+                                    ui.label("Track the status of your escalated complaints and official Super Admin rulings.").classes("text-xs text-slate-500 mb-4")
+
+                                    if not my_complaints:
+                                        ui.label("You have not filed any complaints with the Super Admin Helpline.").classes("text-xs text-slate-500 p-4 bg-slate-50 rounded-lg")
+                                    else:
+                                        for tk in my_complaints:
+                                            with ui.card().classes("w-full p-4 mb-3 border border-slate-200 shadow-none bg-slate-50"):
+                                                with ui.row().classes("w-full justify-between items-start gap-2 mb-1"):
+                                                    ui.label(f"Ticket #{tk.id} • {tk.subject}").classes("font-bold text-xs text-slate-900 flex-1")
+                                                    ui.badge(tk.status, color="emerald" if tk.status == "Resolved" else "amber").classes("text-[10px]")
+                                                ui.label(tk.description or "").classes("text-xs text-slate-600 whitespace-pre-line mb-2")
+                                                if tk.admin_reply:
+                                                    with ui.row().classes("w-full items-start gap-2 bg-emerald-50 border border-emerald-200 p-2.5 rounded-lg"):
+                                                        ui.icon("verified", size="16px").classes("text-emerald-700 mt-0.5")
+                                                        ui.label(f"Super Admin Ruling: {tk.admin_reply}").classes("text-xs font-semibold text-emerald-900")
+                                                else:
+                                                    ui.label("Awaiting Super Admin review...").classes("text-[11px] italic text-amber-700")
+
+                    render_client_helpline()
+
+            # ===============================================================
+            # TAB: INFORMATION PAGE (TERMS, ESCROW & PRIVACY POLICY)
+            # ===============================================================
+            with ui.tab_panel(tab_terms_info).classes("p-0"):
+                with ui.card().classes("w-full p-6 rounded-xl bg-white border border-slate-200 shadow-sm"):
+                    render_terms_and_privacy_content()
+
     # -----------------------------------------------------------------------
     # CLIENT AGENCY SWITCHER DIALOG (Choose Agency by Verified Client Reviews)
     # -----------------------------------------------------------------------
@@ -2901,7 +3390,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
             }
             rated_tenants = get_rated_tenants(db)
             services = db.query(Service).filter(Service.tenant_id == active_tid).all()
-            service_options = {s.id: f"{s.title} (KES {float(s.base_price_kes or 0):,.0f})" for s in services}
+            service_options = {s.id: f"{s.title} (Base KES {float(s.base_price_kes or 0):,.0f})" for s in services}
             service_prices = {s.id: float(s.base_price_kes or 0) for s in services}
             service_days = {s.id: int(s.turnaround_days or 3) for s in services}
         finally:
@@ -2944,7 +3433,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                     service_days.clear()
                     new_opts = {}
                     for s in svcs:
-                        new_opts[s.id] = f"{s.title} (KES {float(s.base_price_kes or 0):,.0f})"
+                        new_opts[s.id] = f"{s.title} (Base KES {float(s.base_price_kes or 0):,.0f})"
                         service_prices[s.id] = float(s.base_price_kes or 0)
                         service_days[s.id] = int(s.turnaround_days or 3)
                     service_sel.options = new_opts
@@ -2956,7 +3445,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
             if tenant_sel is not None:
                 tenant_sel.on_value_change(on_tenant_change)
 
-            with ui.row().classes("w-full gap-2 mb-2"):
+            with ui.row().classes("w-full gap-2 mb-1"):
                 quoted_in = ui.number(
                     "Estimated Escrow Fee (KES)" if is_client else "Quoted Fee (KES)",
                     value=2500,
@@ -2964,6 +3453,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
                 ).classes("flex-1").props("outlined dense")
                 prio_sel = ui.select(["Low", "Normal", "High", "Urgent"], value="Normal", label="Urgency / Priority").classes("w-40").props("outlined dense")
 
+            ui.label("Note: Base catalog prices are subject to adjustment by the agency based on deadline urgency & scope.").classes("text-[11px] text-slate-500 mb-2")
             deadline_in = ui.input("Deadline (YYYY-MM-DD HH:MM)", value=default_deadline).classes("w-full mb-3").props("outlined dense")
 
             def on_service_change(e) -> None:
@@ -3099,7 +3589,7 @@ def dashboard_page(tenant_id: int | None = None) -> None:
             ui.label(f"M-Pesa Escrow STK Push — {row['ref']}").classes("text-lg font-bold text-slate-900")
             ui.label(row["title"]).classes("text-sm text-slate-500 mb-2")
             ui.label(
-                "Funds paid here are held in AcadFlow Escrow until you click Accept Work."
+                "Funds paid here are held in AcadFlow Escrow until you click Accept Work. Transactions outside AcadFlow are not eligible for dispute resolution or refunds."
             ).classes("text-xs text-indigo-800 bg-indigo-50 border border-indigo-200 p-2.5 rounded-lg mb-4")
             phone_in = ui.input("M-Pesa Phone Number (2547...)", value=default_phone, placeholder="254712345678").classes("w-full mb-3").props("outlined dense")
             amount_in = ui.number("Escrow Amount (KES)", value=row["balance"], min=1).classes("w-full mb-4").props("outlined dense")
